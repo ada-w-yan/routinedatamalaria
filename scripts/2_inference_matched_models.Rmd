@@ -1,0 +1,328 @@
+---
+title: "Modelling reinfection and dropout"
+author: "Ada Yan"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r global_options, include=FALSE}
+knitr::opts_chunk$set(warning=FALSE, message=FALSE, echo = FALSE)
+```
+
+```{r include = FALSE}
+rm(list = ls())
+library(tidyverse)
+library(rstan)
+options(mc.cores = parallel::detectCores()) # parallelisation of inference
+rstan::rstan_options(auto_write = TRUE) # avoids recompilation of Stan files for inference
+dir_name <- "output/dropout_paper_files1/"
+if(!dir.exists(dir_name)) dir.create(dir_name)
+source("general_functions.R")
+set.seed(1)
+```
+
+```{r}
+days_in_year <- 365.25
+true_mean_time_reinfection <- c(.1, .5, 1, seq(2, 10, by = 2))
+true_mean_time_dropout <- true_mean_time_reinfection[-1]
+calc_lambda <- function(mean_time) 1 / mean_time / days_in_year
+p <- seq(0.2, 0.8, by = .2)
+N <- 1000
+time_to_end_date <- days_in_year * 10
+```
+
+```{r}
+simulate_data_reinfection <- function(true_mean_time_reinfection, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_reinfection_", 
+                         make_filename_from_number(true_mean_time_reinfection), ".rds")
+  if(!eval) return(sim_filename)
+  
+  lambda <- calc_lambda(true_mean_time_reinfection)
+  
+  # generate time to next event
+  next_times <- rexp(N, lambda)
+  next_times[next_times > time_to_end_date] <- -1
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+```
+
+```{r}
+do_inference <- function(sim_fn, inference_model, true_mean_time_reinfection, true_mean_time_dropout, p, eval = TRUE) {
+  inferred_vars <- formalArgs(sim_fn) %>% setdiff("eval")
+  
+  par_values = list(true_mean_time_reinfection = true_mean_time_reinfection,
+                    true_mean_time_dropout = true_mean_time_dropout,
+                    p = p)
+  par_values <- par_values[inferred_vars]
+  
+  sim_filename <- do.call(sim_fn, c(par_values, list(eval = FALSE)))
+  fit_filename <- gsub("sim_data", "fit", sim_filename)
+  if(!eval) return(fit_filename)
+  time_between_cases <- sim_filename %>% readRDS()
+  
+  data_list <- list(N = length(time_between_cases), 
+                    time_between_cases = time_between_cases,
+                    D = time_to_end_date)
+  
+  fit <- fit_stan_defaults(inference_model, data_list)
+  saveRDS(fit, fit_filename)
+  invisible(NULL)
+}
+
+get_quantiles <- function(sim_fn, true_mean_time_reinfection, true_mean_time_dropout, p) {
+  quantile_df <- function(x, probs = c(0.025, 0.5, 0.975)) {
+    tibble(
+      val = quantile(x, probs, na.rm = TRUE),
+      quant = probs
+    )
+  }
+  
+  par_names <- c("one_on_lambda", "gamma", "p")
+  quantiles <- do_inference(sim_fn = sim_fn, 
+                            true_mean_time_reinfection = true_mean_time_reinfection, 
+                            true_mean_time_dropout = true_mean_time_dropout, 
+                            p = p, 
+                            eval = FALSE) %>%
+    readRDS() %>%
+    pluck("fit") %>%
+    as.matrix() %>%
+    as_tibble() %>%
+    select(any_of(par_names)) %>%
+    pivot_longer(everything(), names_to = "par_name") %>%
+    group_by(par_name) %>%
+    reframe(quantile_df(value)) %>%
+    ungroup() %>%
+    mutate(true_one_on_lambda = !!true_mean_time_reinfection * days_in_year,
+           true_gamma = 1/(!!true_mean_time_dropout * days_in_year),
+           true_p = !!p) %>%
+    select(par_name, val, quant, starts_with("true")) %>%
+    mutate(error = case_match(par_name,
+                              "one_on_lambda" ~ (val - true_one_on_lambda) / true_one_on_lambda,
+                              "gamma" ~ (val - true_gamma) / true_gamma,
+                              "p" ~ (val - true_p) / true_p),
+           error = error * 100)
+}
+
+plot_error_base <- function(quantiles, x_var) {
+  quantiles %>%
+    ggplot(aes(.data[[x_var]])) +
+    geom_point(aes(y = `0.5`)) +
+    geom_errorbar(aes(ymin = `0.025`, ymax = `0.975`)) +
+    geom_hline(yintercept = 0, linetype = "dotted") +
+    theme_bw() +
+    coord_cartesian(ylim = c(-200, 200)) +
+    ylab("Error (%)")
+}
+```
+
+```{r eval = FALSE}
+inference_model <- "infer_reinfection"
+inference_model <- rstan::stan_model(get_model_filename(inference_model))
+lapply(true_mean_time_reinfection, 
+       do_inference, 
+       sim_fn = simulate_data_reinfection, 
+       inference_model = "infer_reinfection",
+       true_mean_time_dropout = 0,
+       p = 0,
+       eval = TRUE)
+
+quantiles_reinfection <- lapply(true_mean_time_reinfection, 
+                                get_quantiles, 
+                                sim_fn = simulate_data_reinfection,
+                                true_mean_time_dropout = 0,
+                                p = 0) %>%
+  bind_rows()
+saveRDS(quantiles_reinfection, paste0(dir_name, "quantiles_reinfection.rds"))
+```
+
+```{r error-reinfection, fig.cap = "Percentage error in estimates of $1/\\lambda$ for Model 1.", fig.width = 3, fig.height = 3}
+quantiles_reinfection <- readRDS(paste0(dir_name, "quantiles_reinfection.rds"))
+quantiles_reinfection %>%
+  select(true_one_on_lambda, quant, error) %>%
+  pivot_wider(names_from = quant, values_from = error) %>%
+  plot_error_base(x_var = "true_one_on_lambda") +
+  xlab("True mean time to reinfection (days)")
+```
+
+```{r error-reinfection4, fig.cap = "Percentage error in estimates of $1/\\lambda$ for Model 1.", fig.width = 3, fig.height = 3}
+quantiles_reinfection %>%
+  filter(quant == 0.5) %>%
+  mutate(temp = "") %>%
+  ggplot(aes(x = temp, y = error)) +
+  geom_boxplot()
+```
+
+```{r}
+simulate_data_reinfection_dropout <- function(true_mean_time_reinfection, true_mean_time_dropout, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_reinfection_dropout_", 
+                         make_filename_from_number(true_mean_time_reinfection), "_",
+                         make_filename_from_number(true_mean_time_dropout), ".rds")
+  if(!eval) return(sim_filename)
+  
+  lambda <- calc_lambda(true_mean_time_reinfection)
+  gamma <- calc_lambda(true_mean_time_dropout)
+  
+  # generate time to next event
+  next_times <- rexp(N, lambda + gamma)
+  p_dropout <- gamma / (gamma + lambda)
+  dropout_ind <- rbinom(N, 1, p_dropout)
+  past_end_date <- next_times > time_to_end_date
+  # status = 0 if dropped out or infection past end date, 1 otherwise
+  next_times[past_end_date | dropout_ind] <- -1 
+  
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        true_mean_time_dropout = true_mean_time_dropout)
+```
+
+```{r eval = FALSE}
+inference_model <- "infer_reinfection_dropout_model_selection"
+inference_model <- rstan::stan_model(get_model_filename(inference_model))
+
+do_inference_partial <- \(true_mean_time_reinfection, true_mean_time_dropout)
+do_inference(simulate_data_reinfection_dropout, inference_model, true_mean_time_reinfection, true_mean_time_dropout, p = 0, eval = TRUE)
+
+apply_named_args(par_grid, 1, do_inference_partial)
+
+get_quantiles_partial <- \(true_mean_time_reinfection, true_mean_time_dropout) 
+get_quantiles(simulate_data_reinfection_dropout, true_mean_time_reinfection, true_mean_time_dropout, p = 0)
+quantiles_reinfection_dropout <- apply_named_args(par_grid, 1, get_quantiles_partial) %>%
+  bind_rows()
+saveRDS(quantiles_reinfection_dropout, paste0(dir_name, "quantiles_reinfection_dropout.rds"))
+```
+
+```{r error-reinfection-dropout, fig.cap = "Perentage error in estimates of $1/\\lambda$ for Model 2, for different true values of $1/\\lambda$ in days (x-axis) and $1/\\gamma$ in years (y-axis).", fig.width = 8, fig.height = 3}
+plot_years <- c(0.5, 4, 10)
+quantiles_reinfection_dropout <- readRDS(paste0(dir_name, "quantiles_reinfection_dropout.rds"))
+quantiles_reinfection_dropout %>%
+  select(true_one_on_lambda, true_gamma, par_name, quant, error) %>%
+  mutate(true_one_on_gamma = 1 / true_gamma / days_in_year) %>%
+  filter(par_name == "one_on_lambda", true_one_on_gamma %in% plot_years) %>%
+  pivot_wider(names_from = quant, values_from = error) %>%
+  plot_error_base(x_var = "true_one_on_lambda") +
+  xlab("True mean time to reinfection (days)") +
+  facet_wrap(~true_one_on_gamma)
+```
+```{r fig.width = 3, fig.height = 3}
+quantiles_reinfection_dropout %>%
+  select(true_one_on_lambda, true_gamma, par_name, quant, error) %>%
+  mutate(true_one_on_gamma = 1 / true_gamma / days_in_year) %>%
+  filter(par_name == "gamma", true_one_on_lambda == 4 * 365.25) %>%
+  pivot_wider(names_from = quant, values_from = error) %>%
+  plot_error_base(x_var = "true_one_on_gamma") +
+  xlab("True mean time to dropout (days)") +
+  ylab(latex2exp::TeX("Error in $\\gamma$ (1/days)"))
+```
+
+```{r error-reinfection-dropout2, fig.cap = "Percentage error in estimates of $\\gamma$ for Model 2, for different true values of $1/\\lambda$ in days (x-axis) and $1/\\gamma$ in years (y-axis).", fig.width = 8, fig.height = 3}
+quantiles_reinfection_dropout %>%
+  select(true_one_on_lambda, true_gamma, par_name, quant, error) %>%
+  mutate(true_one_on_gamma = 1 / true_gamma / days_in_year) %>%
+  filter(par_name == "gamma", true_one_on_gamma %in% plot_years) %>%
+  pivot_wider(names_from = quant, values_from = error) %>%
+  plot_error_base(x_var = "true_one_on_lambda") +
+  xlab("True mean time to reinfection (days)") +
+  facet_wrap(~true_one_on_gamma)
+
+```
+
+```{r fig.width = 3, fig.height = 3}
+quantiles_reinfection_dropout %>%
+  select(true_one_on_lambda, true_gamma, par_name, quant, error) %>%
+  mutate(true_one_on_gamma = 1 / true_gamma / days_in_year) %>%
+  filter(par_name == "one_on_lambda", true_one_on_gamma == 4) %>%
+  pivot_wider(names_from = quant, values_from = error) %>%
+  plot_error_base(x_var = "true_one_on_lambda") +
+  xlab("True mean time to reinfection (days)") +
+  ylab(latex2exp::TeX("Error in $1/\\lambda$ (days)"))
+```
+
+```{r error-reinfection-dropout3, fig.cap = "Percentage error in estimates of $\\gamma$ for Model 2, for different true values of $1/\\lambda$ in days (x-axis) and $1/\\gamma$ in years (y-axis).", fig.width = 3, fig.height = 3}
+quantiles_reinfection_copy <- quantiles_reinfection %>%
+  select(par_name, quant, error) %>%
+  mutate(model = 1)
+quantiles_reinfection_dropout %>%
+  select(par_name, quant, error) %>%
+  mutate(model = 2) %>%
+  bind_rows(quantiles_reinfection_copy) %>%
+  mutate(model = paste0("Model ", model),
+         par_name = factor(par_name, levels = c("one_on_lambda", "gamma"))) %>%
+  filter(quant == 0.5) %>%
+  ggplot(aes(x = par_name, y = error)) +
+  facet_wrap(~model, nrow = 1, drop = TRUE, scales = "free_x") +
+  geom_boxplot() +
+  theme_bw() +
+  xlab("Parameter") +
+  ylab("% error in inferred value") +
+  coord_cartesian(ylim = c(-100, 100)) +
+  geom_hline(yintercept = 0, linetype = "dotted") +
+  scale_x_discrete(labels = unname(latex2exp::TeX(c("$1/\\lambda$", "$\\gamma$"))))
+
+quantiles_reinfection_dropout %>%
+  select(par_name, quant, error) %>%
+  mutate(model = 2) %>%
+  bind_rows(quantiles_reinfection_copy) %>%
+  mutate(model = paste0("Model ", model)) %>%
+  filter(quant == 0.5) %>%
+  mutate(small_error = abs(error) < 10) %>%
+    group_by(model, par_name) %>%
+  summarise(prop = sum(small_error) / n())
+```
+
+```{r eval = FALSE}
+# this is supposed to be somewhere else?
+simulate_data_reinfection_p_obs <- function(true_mean_time_reinfection, p, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_reinfection_p_obs_", 
+                         make_filename_from_number(true_mean_time_reinfection), "_",
+                         make_filename_from_number(p), ".rds")
+  if(!eval) return(sim_filename)
+  
+  lambda <- calc_lambda(true_mean_time_reinfection)
+  
+  # generate time to next event
+  next_times <- rexp(N, p * lambda)
+  next_times[next_times > time_to_end_date] <- -1
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        p = p, eval = TRUE)
+```
+
+```{r}
+simulate_data_reinfection_dropout_p_obs <- function(true_mean_time_reinfection, true_mean_time_dropout, p, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_reinfection_dropout_", 
+                         make_filename_from_number(true_mean_time_reinfection), "_",
+                         make_filename_from_number(true_mean_time_dropout), "_",
+                         make_filename_from_number(p), ".rds")
+  if(!eval) return(sim_filename)
+  
+  lambda <- calc_lambda(true_mean_time_reinfection)
+  gamma <- calc_lambda(true_mean_time_dropout)
+  
+  # generate time to next event
+  next_times <- rexp(N, p * lambda + gamma)
+  p_dropout <- gamma / (gamma + p * lambda)
+  dropout_ind <- rbinom(N, 1, p_dropout)
+  past_end_date <- next_times > time_to_end_date
+  # status = 0 if dropped out or infection past end date, 1 otherwise
+  next_times[past_end_date | dropout_ind] <- -1 
+  
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        true_mean_time_dropout = true_mean_time_dropout, 
+                        p = p,
+                        eval = TRUE)
+```
+
+
+```{r}
+```

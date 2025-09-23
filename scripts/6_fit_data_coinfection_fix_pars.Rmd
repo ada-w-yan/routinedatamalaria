@@ -1,0 +1,251 @@
+---
+title: "Fitting model to data where coinfection is possible -- fixing unidentifiable parameters"
+author: "Ada Yan"
+date: "`r Sys.Date()`"
+output: bookdown::html_document2
+---
+
+Given the unidentifiability of model parameters in the co-infection model, should we fix some parameters, or fit a simpler model?
+
+```{r global_options, include=FALSE}
+knitr::opts_chunk$set(warning=FALSE, message=FALSE, echo = FALSE)
+```
+
+```{r include = FALSE}
+rm(list = ls())
+# library(fitdistrplus)
+library(tidyverse)
+library(rstan)
+options(mc.cores = parallel::detectCores()) # parallelisation of inference
+rstan::rstan_options(auto_write = TRUE) # avoids recompilation of Stan files for inference
+dir_name <- "output/fit_data_coinfection_fix_pars_files1/"
+sim_dir_name <- "output/dropout_paper_files1/"
+if(!dir.exists(dir_name)) dir.create(dir_name)
+samples_filename <- paste0(sim_dir_name, "samples_coinfection2.rds")
+source("general_functions.R")
+set.seed(1)
+```
+
+\begin{equation}
+\begin{aligned}
+\frac{dT}{dt} &= (1 - p) \tau I - (\omega + \gamma) T\\
+\frac{dR}{dt} &= \omega T + \delta A - (\lambda + \gamma) R \\
+\frac{dI}{dt} &= s \lambda R - (\tau + \gamma) I\\
+\frac{dA}{dt} &= (1 - s) \lambda R - (\delta + \gamma) A\\
+\frac{dB}{dt} &= p \tau I\\
+\frac{dU}{dt} &= \gamma (T + R + I + A)
+\end{aligned}
+(\#eq:model)
+\end{equation}
+
+We solve these ODEs numerically in Stan as the analytic solution required finding roots
+
+The likelihood for observation is
+
+\begin{equation}
+\begin{aligned}
+P(Y = y | \lambda) &= \frac{dB}{dt}\bigg\rvert_{t = y} \\
+\end{aligned}
+(\#eq:likelihood-obs)
+\end{equation}
+
+The likelihood for no observation (dropout/censoring) is
+
+\begin{equation}
+\begin{aligned}
+P(unobserved | \theta) &= \lim_{t \to \infty} U(t) + \lim_{t \to \infty} B(t) - B(D) \\ 
+\end{aligned}
+(\#eq:likelihood-dropout)
+\end{equation}
+
+```{r}
+days_in_year <- 365.25
+time_to_end_date <- days_in_year * 10
+samples <- readRDS(samples_filename) %>%
+  as_tibble() %>%
+  mutate(idx = seq_len(n()))
+N_samples <- nrow(samples)
+par_names <- colnames(samples) %>%
+  setdiff("idx")
+
+simulate_data_coinfection <- function(samples, idx, eval = TRUE) {
+  sim_filename <- paste0(sim_dir_name, "sim_data_coinfection2_", 
+                         make_filename_from_number(idx), ".rds")
+  if(!eval) return(sim_filename)
+  
+  pars <- samples %>%
+    filter(idx == !!idx) %>%
+    mutate(across(starts_with("one_on_"), ~ 1/.x)) %>%
+    rename_with(~ gsub("one_on_", "", .), everything()) %>%
+    as.list()
+  sim_individual <- function() {
+    time_to_event <- 0
+    current_state <- "T"
+    # while not observed or dropped out
+    while(!(current_state %in% c("B", "U")) && time_to_event < time_to_end_date) {
+      if(current_state == "T") {
+        rates <- c(pars$omega, pars$gamma)
+        next_states <- c("R", "U")
+      } else if(current_state == "R") {
+        rates <- c(pars$s * pars$lambda, (1 - pars$s) * pars$lambda, pars$gamma)
+        next_states <- c("I", "A", "U")
+      } else if(current_state == "I") {
+        rates <- c(pars$p * pars$tau, (1 - pars$p) * pars$tau, pars$gamma)
+        next_states <- c("B", "T", "U")
+      } else if(current_state == "A") {
+        rates <- c(pars$delta, pars$gamma)
+        next_states <- c("R", "U")
+      } else {
+        stop("unknown state")
+      }
+      
+      time_to_event <- time_to_event + rexp(1, rate = sum(rates))
+      prob_next_state <- cumsum(rates) / sum(rates)
+      # draw a random number. The next state is the first state with a cumulative sum probability greater than
+      # the random number
+      # Gillespie algorithm
+      current_state <- next_states[prob_next_state > runif(1)][1]
+    }
+    
+    # code time to event as -1 if unobserved
+    time_to_event <- if(current_state == "B" && time_to_event < time_to_end_date) time_to_event else -1
+    time_to_event
+  }
+  
+  # generate time to next event
+  next_times <- replicate(N, sim_individual())
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+
+do_inference <- function(idx, inference_model, eval) {
+  sim_filename <- simulate_data_coinfection(idx = idx, eval = FALSE)
+  fit_filename <- gsub("sim_data", "fit", sim_filename)
+  fit_filename <- gsub(sim_dir_name, dir_name, fit_filename)
+  
+  if(!eval) return(fit_filename)
+  
+  time_between_cases <- readRDS(sim_filename)
+  
+  observed_cases <- time_between_cases[time_between_cases > 0] %>% sort()
+  n_unobserved <- sum(time_between_cases < 0)
+  
+  # define parameters and their ranges
+  par_names <- c("p", "s", "one_on_omega", "one_on_tau", "one_on_delta")
+  par_ranges <- matrix(c(0, 1,
+                         0, 1,
+                         1, 14,
+                         .5, 5,
+                         30., 180.),
+                       nrow = 2)
+  # take the mean value of all fixed parameters
+  mean_values <- apply(par_ranges, 2, mean)
+  names(mean_values) <- par_names
+  
+  data_list <- c(list(time_between_cases = observed_cases,
+                      n_observed = length(observed_cases),
+                      n_unobserved = n_unobserved,
+                      D = time_to_end_date),
+                 as.list(mean_values))
+  
+  fit <- fit_stan_defaults(inference_model, data_list)
+  saveRDS(fit, fit_filename)
+  invisible(NULL)
+}
+```
+
+```{r eval = FALSE}
+inference_model <- "infer_coinfection_fixed_pars"
+inference_model <- rstan::stan_model(get_model_filename(inference_model))
+
+do_inference_partial <- \(idx) do_inference(idx, inference_model, eval = TRUE)
+lapply(seq_len(N_samples), do_inference_partial)
+```
+
+```{r eval = FALSE}
+get_quantiles <- function(idx) {
+  quantile_df <- function(x, probs = c(0.25, 0.5, 0.75)) {
+    tibble(
+      val = quantile(x, probs, na.rm = TRUE),
+      quant = probs
+    )
+  }
+  filename <- do_inference(idx, eval = FALSE)
+  if(!file.exists(filename)) return(NULL)
+  quantiles <- filename %>%
+    readRDS() %>%
+    pluck("fit") %>%
+    as.matrix() %>%
+    as_tibble()
+  if(nrow(quantiles) == 0) return(NULL)
+
+  quantiles <- quantiles %>%
+    mutate(one_on_gamma = 1 / gamma) %>%
+    select(one_on_p_s_lambda, one_on_gamma) %>%
+    pivot_longer(everything(), names_to = "par_name") %>%
+    group_by(par_name) %>%
+    reframe(quantile_df(value)) %>%
+    ungroup() %>%
+    mutate(idx = idx)
+  quantiles
+}
+
+
+quantiles <- lapply(seq_len(N_samples), get_quantiles) %>%
+  bind_rows()
+samples_subset <- samples %>%
+  select(one_on_p_s_lambda, one_on_gamma, idx)
+quantiles <- quantiles %>%
+  inner_join(pivot_longer(samples_subset, -idx, names_to = "par_name", values_to = "true_value")) %>%
+  mutate(error = (val - true_value) / true_value * 100)
+saveRDS(quantiles, paste0(dir_name, "quantiles_coinfection2.rds"))
+```
+
+```{r abs-error, fig.cap = "Median and IQR of inferred values.", fig.width = 5, fig.height = 2.5}
+quantiles <- readRDS(paste0(dir_name, "quantiles_coinfection2.rds"))
+
+par_ranges <- tibble(par_name = rep(c("one_on_p_s_lambda", 
+                                      "one_on_gamma"),
+                                    each = 2),
+                     value = c(1/0.03, 1/2e-4,
+                               0, 5000))
+
+quantiles %>%
+  select(par_name, quant, val, true_value) %>%
+  pivot_wider(names_from = quant, values_from = val) %>%
+  ggplot(aes(x = true_value)) +
+  facet_wrap(~par_name, scales = "free") +
+  geom_errorbar(aes(ymin = `0.25`, ymax = `0.75`)) +
+  geom_point(aes(y = `0.5`)) +
+  geom_line(data = par_ranges, aes(x = value, y = value), linetype = "dotted") +
+  theme_bw() +
+  ylab("Inferred value") +
+  xlab("True value") +
+  theme(aspect.ratio = 1)
+```
+
+Very similar results to using the simpler model.
+
+```{r, fig.width = 5, fig.height = 3}
+get_prop_dropout <- function(idx) {
+  time_between_cases <- simulate_data_coinfection(samples, idx, eval = FALSE) %>%
+  readRDS()
+  sum(time_between_cases < 0) / length(time_between_cases)
+}
+get_prop_dropout <- Vectorize(get_prop_dropout)
+
+prop_dropout <- quantiles %>%
+  filter(par_name == "one_on_p_s_lambda", quant == 0.5) %>%
+  mutate(prop_dropout = get_prop_dropout(idx))
+
+prop_dropout %>%
+  inner_join(samples) %>%
+  mutate(abs_error = abs(error),
+         abs_error = cut(abs_error, breaks = c(0, 20, 50, 100, Inf))) %>%
+  ggplot(aes(x = prop_dropout, y = s, colour = abs_error)) +
+  geom_point() +
+  scale_colour_viridis_d(option = "viridis", direction = -1) +
+  theme_bw() +
+  xlab("Proportion of individuals with no observed re-infection") +
+  labs(colour = "Magnitude of error (%)")
+```

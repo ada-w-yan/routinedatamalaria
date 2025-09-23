@@ -1,0 +1,423 @@
+---
+title: "Modelling reinfection and dropout"
+author: "Ada Yan"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r global_options, include=FALSE}
+knitr::opts_chunk$set(warning=FALSE, message=FALSE, echo = FALSE)
+```
+
+```{r include = FALSE}
+rm(list = ls())
+library(tidyverse)
+library(ggforce)
+dir_name <- "output/dropout_paper_files1/"
+if(!dir.exists(dir_name)) dir.create(dir_name)
+source("general_functions.R")
+set.seed(1)
+```
+
+```{r}
+days_in_year <- 365.25
+true_mean_time_reinfection <- c(.1, .5, 1, seq(2, 10, by = 2))
+true_mean_time_dropout <- true_mean_time_reinfection[-1]
+calc_lambda <- function(mean_time) 1 / mean_time / days_in_year
+p <- seq(0.2, 0.8, by = .2)
+N <- 1000
+time_to_end_date <- days_in_year * 10
+```
+
+```{r}
+simulate_data_reinfection <- function(true_mean_time_reinfection, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_reinfection_", 
+                         make_filename_from_number(true_mean_time_reinfection), ".rds")
+  if(!eval) return(sim_filename)
+  
+  lambda <- calc_lambda(true_mean_time_reinfection)
+  
+  # generate time to next event
+  next_times <- rexp(N, lambda)
+  next_times[next_times > time_to_end_date] <- -1
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+```
+
+```{r eval = FALSE}
+invisible(lapply(true_mean_time_reinfection, simulate_data_reinfection, eval = TRUE))
+```
+
+```{r}
+simulate_data_reinfection_dropout <- function(true_mean_time_reinfection, true_mean_time_dropout, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_reinfection_dropout_", 
+                         make_filename_from_number(true_mean_time_reinfection), "_",
+                         make_filename_from_number(true_mean_time_dropout), ".rds")
+  if(!eval) return(sim_filename)
+  
+  lambda <- calc_lambda(true_mean_time_reinfection)
+  gamma <- calc_lambda(true_mean_time_dropout)
+  
+  # generate time to next event
+  next_times <- rexp(N, lambda + gamma)
+  p_dropout <- gamma / (gamma + lambda)
+  dropout_ind <- rbinom(N, 1, p_dropout)
+  past_end_date <- next_times > time_to_end_date
+  # status = 0 if dropped out or infection past end date, 1 otherwise
+  next_times[past_end_date | dropout_ind] <- -1 
+  
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        true_mean_time_dropout = true_mean_time_dropout, eval = TRUE)
+```
+
+```{r eval = FALSE}
+invisible(apply_named_args(par_grid, 1, simulate_data_reinfection_dropout))
+```
+
+```{r}
+simulate_data_reinfection_p_obs <- function(true_mean_time_reinfection, p, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_reinfection_p_obs_", 
+                         make_filename_from_number(true_mean_time_reinfection), "_",
+                         make_filename_from_number(p), ".rds")
+  if(!eval) return(sim_filename)
+  
+  lambda <- calc_lambda(true_mean_time_reinfection)
+  
+  # generate time to next event
+  next_times <- rexp(N, p * lambda)
+  next_times[next_times > time_to_end_date] <- -1
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        p = p, eval = TRUE)
+```
+
+```{r eval = FALSE}
+invisible(apply_named_args(par_grid, 1, simulate_data_reinfection_p_obs))
+```
+
+```{r}
+simulate_data_reinfection_dropout_p_obs <- function(true_mean_time_reinfection, true_mean_time_dropout, p, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_reinfection_dropout_", 
+                         make_filename_from_number(true_mean_time_reinfection), "_",
+                         make_filename_from_number(true_mean_time_dropout), "_",
+                         make_filename_from_number(p), ".rds")
+  if(!eval) return(sim_filename)
+  
+  lambda <- calc_lambda(true_mean_time_reinfection)
+  gamma <- calc_lambda(true_mean_time_dropout)
+  
+  # generate time to next event
+  next_times <- rexp(N, p * lambda + gamma)
+  p_dropout <- gamma / (gamma + p * lambda)
+  dropout_ind <- rbinom(N, 1, p_dropout)
+  past_end_date <- next_times > time_to_end_date
+  # status = 0 if dropped out or infection past end date, 1 otherwise
+  next_times[past_end_date | dropout_ind] <- -1 
+  
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        true_mean_time_dropout = true_mean_time_dropout, 
+                        p = p,
+                        eval = TRUE)
+```
+
+```{r eval = FALSE}
+invisible(apply_named_args(par_grid, 1, simulate_data_reinfection_dropout_p_obs))
+```
+
+```{r}
+get_unobserved <- function(sim_data) {
+  grouping_vars <- colnames(sim_data) %>% setdiff("time_between_cases")
+  sim_data %>%
+    group_by(across(all_of(grouping_vars))) %>%
+    summarise(prop_unobserved = sum(time_between_cases == -1) / n()) %>%
+    ungroup()
+}
+
+plot_unobserved_base <- function(unobserved) {
+  unobserved %>%
+    ggplot() +
+    geom_col(aes(x = true_mean_time_reinfection, y = prop_unobserved), color = "black") +
+    theme_bw() +
+    coord_cartesian(ylim = c(0, 1)) +
+    xlab("True mean time to reinfection (years)") +
+    ylab("Proportion unobserved")
+}
+
+plot_observed_base <- function(sim_data) {
+  sim_data %>%
+    filter(time_between_cases != -1) %>%
+    ggplot() +
+    geom_density(aes(x = time_between_cases)) +
+    theme_bw() +
+    xlab("Time between cases (days)") +
+    ylab("Density") +
+    guides(x =  guide_axis(angle = 90))
+}
+
+get_KM_data <- function(filename, label) {
+  filename %>% readRDS() %>%
+    enframe(name = NULL, value = "time_between_cases") %>%
+    mutate(label = !!label,
+           status = as.numeric(time_between_cases > 0),
+           time_between_cases = if_else(time_between_cases > 0, time_between_cases, time_to_end_date))
+  
+}
+
+plot_cumul_risk <- function(KM_data) {
+  fit <- survminer::surv_fit(Surv(time_between_cases, status) ~ label, data = KM_data)
+  g <- survminer::ggsurvplot(fit,
+                             ggtheme = theme_minimal(),
+                             censor = FALSE)
+  g$data.survplot %>%
+    mutate(label = as.numeric(as.character(label)),
+           label = factor(label),
+           risk = 1 - surv) %>%
+    ggplot(aes(x = time, color = label)) +
+    geom_line(aes(y = risk)) +
+    theme_bw() +
+    xlab("Time (days)") +
+    ylab("Cumulative risk of recurrence") +
+    scale_color_brewer(palette = "RdBu") +
+    labs(color = latex2exp::TeX("$1/\\lambda$ (years)")) +
+    coord_cartesian(ylim = c(0, 1))
+  # g <- survminer::ggsurvplot(fit,
+  #                     ggtheme = theme_minimal(),
+  #                     censor = FALSE,
+  #                     palette = "RdBu") +
+  # xlab("Time (days)")
+}
+```
+
+```{r plot-observed-reinfection-1, fig.cap = "Density plots of time between cases, for Model 1 and different true values of the mean time to re-infection."}
+get_simulated_data <- function(true_mean_time_reinfection) {
+  simulate_data_reinfection(true_mean_time_reinfection, eval = FALSE) %>%
+    readRDS() %>%
+    enframe(name = NULL, value = "time_between_cases") %>%
+    mutate(true_mean_time_reinfection = !!true_mean_time_reinfection)
+}
+
+sim_data <- lapply(true_mean_time_reinfection, get_simulated_data) %>%
+  bind_rows()
+
+sim_data %>%
+  plot_observed_base() +
+  facet_wrap(~true_mean_time_reinfection)
+```
+
+```{r plot-unobserved-reinfection-1, fig.cap = "The proportion of individuals without an observed second infection, for Model 1 and different true values of the mean time to re-infection."}
+sim_data %>% get_unobserved() %>%
+  plot_unobserved_base()
+```
+
+```{r KM-model1, fig.cap = "Cumulative risk for Model 1.", fig.width = 5, fig.height = 3}
+get_KM_data_wrapper <- function(true_mean_time_reinfection) {
+  filename <- simulate_data_reinfection(true_mean_time_reinfection, eval = FALSE)
+  get_KM_data(filename, true_mean_time_reinfection)
+}
+
+model_1_KM_data <- lapply(true_mean_time_reinfection, get_KM_data_wrapper) %>%
+  bind_rows()
+g <- model_1_KM_data %>%
+  plot_cumul_risk()
+g
+```
+
+```{r plot-observed-reinfection-2, fig.cap = "Density plots of time between cases, for Model 2 and different true values of the mean time to re-infection (columns) and mean time to dropout (rows)."}
+get_simulated_data <- function(true_mean_time_reinfection, true_mean_time_dropout) {
+  simulate_data_reinfection_dropout(true_mean_time_reinfection, true_mean_time_dropout, eval = FALSE) %>%
+    readRDS() %>%
+    enframe(name = NULL, value = "time_between_cases") %>%
+    mutate(true_mean_time_reinfection = !!true_mean_time_reinfection,
+           true_mean_time_dropout = !!true_mean_time_dropout)
+}
+
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        true_mean_time_dropout = true_mean_time_dropout)
+
+sim_data <- apply_named_args(par_grid, 1, get_simulated_data) %>%
+  bind_rows()
+
+sim_data %>%
+  plot_observed_base() +
+  facet_grid(true_mean_time_dropout~true_mean_time_reinfection)
+```
+
+```{r plot-unobserved-reinfection-2, fig.cap = "The proportion of individuals without an observed second infection, for Model 2 and different true values of the mean time to re-infection (x-axis) and mean time to dropout (subplots)."}
+sim_data %>% get_unobserved() %>%
+  plot_unobserved_base() +
+  facet_wrap(~true_mean_time_dropout)
+```
+
+```{r KM-model2, fig.cap = "Cumulative risk for Model 2.", fig.width = 5, fig.height = 3}
+get_KM_data_wrapper <- function(true_mean_time_reinfection, true_mean_time_dropout) {
+  filename <- simulate_data_reinfection_dropout(true_mean_time_reinfection, true_mean_time_dropout, eval = FALSE)
+  get_KM_data(filename, true_mean_time_reinfection)
+}
+
+plot_KM <- function(true_mean_time_dropout) {
+  lapply(true_mean_time_reinfection, get_KM_data_wrapper, true_mean_time_dropout = true_mean_time_dropout) %>%
+    bind_rows() %>%
+    plot_cumul_risk() +
+    ggtitle(latex2exp::TeX(paste0("$1/\\gamma = $", true_mean_time_dropout, " years")))
+}
+
+lapply(c(0.5, 4, 10), plot_KM)
+
+# par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection, true_mean_time_dropout = c(.5, 4, 10))
+# 
+# apply_named_args(par_grid, 1, get_KM_data_wrapper) %>%
+#   bind_rows() %>%
+```
+
+```{r fig.width = 10, fig.height = 3}
+plot_cumul_risk_multiple <- function(KM_data_list, plot_titles) {
+  format_data <- function(KM_data, plot_title) {
+    fit <- survminer::surv_fit(Surv(time_between_cases, status) ~ label, data = KM_data)
+    g <- survminer::ggsurvplot(fit,
+                               ggtheme = theme_minimal(),
+                               censor = FALSE)
+    g$data.survplot %>%
+      mutate(label = as.numeric(as.character(label)),
+             label = factor(label),
+             risk = 1 - surv,
+             plot_title = plot_title)
+  }
+  
+  g <- Map(format_data, KM_data_list, plot_titles) %>%
+    bind_rows() %>%
+    ggplot(aes(x = time, color = label)) +
+    facet_wrap(~plot_title, nrow = 1, labeller = label_tex) +
+    geom_line(aes(y = risk)) +
+    theme_bw() +
+    xlab("Time (days)") +
+    ylab("Cumulative risk of recurrence") +
+    scale_color_brewer(palette = "RdBu") +
+    labs(color = latex2exp::TeX("$1/\\lambda$ (years)")) +
+    coord_cartesian(ylim = c(0, 1))
+  g
+  
+}
+
+plot_years <- c(10, 4, 0.5)
+plot_titles <- paste0(LETTERS[seq_along(plot_years) + 1], ". Model 2, $1/\\gamma = $", plot_years, " years")
+plot_titles <- c("A. Model 1", plot_titles)
+
+get_KM_data_model2 <- function(true_mean_time_dropout) {
+  lapply(true_mean_time_reinfection, get_KM_data_wrapper, true_mean_time_dropout = true_mean_time_dropout) %>%
+    bind_rows()
+}
+
+model_2_KM_data <- lapply(plot_years, get_KM_data_model2)
+all_KM_data <- c(list(model_1_KM_data), model_2_KM_data)
+plot_cumul_risk_multiple(all_KM_data, plot_titles)
+```
+
+```{r plot-observed-reinfection-3, fig.cap = "Density plots of time between cases, for Model 3 and different true values of the mean time to re-infection (columns) and probability of observation (rows)."}
+get_simulated_data <- function(true_mean_time_reinfection, p) {
+  simulate_data_reinfection_p_obs(true_mean_time_reinfection, p, eval = FALSE) %>%
+    readRDS() %>%
+    enframe(name = NULL, value = "time_between_cases") %>%
+    mutate(true_mean_time_reinfection = !!true_mean_time_reinfection,
+           p = !!p)
+}
+
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        p = p)
+
+sim_data <- apply_named_args(par_grid, 1, get_simulated_data) %>%
+  bind_rows()
+
+sim_data %>%
+  plot_observed_base() +
+  facet_grid(p~true_mean_time_reinfection)
+```
+
+```{r plot-unobserved-reinfection-3, fig.cap = "The proportion of individuals without an observed second infection, for Model 3 and different true values of the mean time to re-infection."}
+sim_data %>% get_unobserved() %>%
+  plot_unobserved_base() +
+  facet_wrap(~p, nrow = 1)
+```
+
+```{r KM-model3, fig.cap = "Kaplan-Meier curves for Model 3.", fig.width = 5, fig.height = 3}
+get_KM_data_wrapper <- function(true_mean_time_reinfection, p) {
+  filename <- simulate_data_reinfection_p_obs(true_mean_time_reinfection, p, eval = FALSE)
+  get_KM_data(filename, true_mean_time_reinfection)
+}
+
+plot_KM <- function(p) {
+  lapply(true_mean_time_reinfection, get_KM_data_wrapper, p = p) %>%
+    bind_rows() %>%
+    plot_cumul_risk() +
+    ggtitle(paste0("p = ", p))
+}
+
+lapply(p, plot_KM)
+```
+```{r plot-observed-reinfection-4, fig.cap = "Density plots of time between cases, for Model 4 and different true values of the mean time to re-infection."}
+get_simulated_data <- function(true_mean_time_reinfection, true_mean_time_dropout, p) {
+  simulate_data_reinfection_dropout_p_obs(true_mean_time_reinfection, true_mean_time_dropout, p, eval = FALSE) %>%
+    readRDS() %>%
+    enframe(name = NULL, value = "time_between_cases") %>%
+    mutate(true_mean_time_reinfection = !!true_mean_time_reinfection,
+           true_mean_time_dropout = !!true_mean_time_dropout,
+           p = !!p)
+}
+
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        true_mean_time_dropout = true_mean_time_dropout,
+                        p = p)
+
+sim_data <- apply_named_args(par_grid, 1, get_simulated_data) %>%
+  bind_rows()
+
+sim_data %>%
+  filter(time_between_cases != -1) %>%
+  ggplot() +
+  geom_density(aes(x = time_between_cases, fill = p, group = p, colour = p), alpha = .3) +
+  theme_bw() +
+  xlab("Time between cases (days)") +
+  ylab("Density") +
+  guides(x =  guide_axis(angle = 90)) +
+  facet_grid(true_mean_time_reinfection~true_mean_time_dropout, scales = "free")
+```
+
+```{r plot-unobserved-reinfection4, fig.cap = "The proportion of individuals without an observed second infection, for Model 4 and different true values of the mean time to re-infection."}
+sim_data %>% get_unobserved() %>%
+  plot_unobserved_base() +
+  facet_grid(true_mean_time_dropout ~ p)
+```
+
+```{r KM-model4, fig.cap = "Kaplan-Meier curves for Model 4.", fig.width = 5, fig.height = 3}
+get_KM_data_wrapper <- function(true_mean_time_reinfection, true_mean_time_dropout, p) {
+  filename <- simulate_data_reinfection_dropout_p_obs(true_mean_time_reinfection, true_mean_time_dropout, p, eval = FALSE)
+  get_KM_data(filename, true_mean_time_reinfection)
+}
+
+plot_KM <- function(true_mean_time_dropout, p) {
+  lapply(true_mean_time_reinfection, 
+         get_KM_data_wrapper, 
+         true_mean_time_dropout = true_mean_time_dropout, 
+         p = p) %>%
+    bind_rows() %>%
+    plot_cumul_risk() +
+    ggtitle(latex2exp::TeX(paste0("$1/\\gamma = $", true_mean_time_dropout, " years, p = ", p)))
+}
+
+par_grid <- expand_grid(true_mean_time_dropout = true_mean_time_dropout, p = p)
+apply_named_args(par_grid, 1, plot_KM)
+```
+
+```{r}
+```

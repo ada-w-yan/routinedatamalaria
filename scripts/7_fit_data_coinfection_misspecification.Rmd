@@ -1,0 +1,374 @@
+---
+title: "Fitting model to data where coinfection is possible -- fitting simpler model"
+author: "Ada Yan"
+date: "`r Sys.Date()`"
+output: bookdown::html_document2
+---
+
+Given the unidentifiability of model parameters in the co-infection model, should we fit a simpler model?
+
+```{r global_options, include=FALSE}
+knitr::opts_chunk$set(warning=FALSE, message=FALSE, echo = FALSE)
+```
+
+```{r include = FALSE}
+rm(list = ls())
+# library(fitdistrplus)
+library(tidyverse)
+library(ggforce)
+library(rstan)
+options(mc.cores = parallel::detectCores()) # parallelisation of inference
+rstan::rstan_options(auto_write = TRUE) # avoids recompilation of Stan files for inference
+dir_name <- "output/fit_data_coinfection_misspecification_files1/"
+sim_dir_name <- "output/dropout_paper_files1/"
+if(!dir.exists(dir_name)) dir.create(dir_name)
+samples_filename <- paste0(sim_dir_name, "samples_coinfection2.rds")
+source("general_functions.R")
+set.seed(1)
+```
+
+\begin{equation}
+\begin{aligned}
+\frac{dT}{dt} &= (1 - p) \tau I - (\omega + \gamma) T\\
+\frac{dR}{dt} &= \omega T + \delta A - (\lambda + \gamma) R \\
+\frac{dI}{dt} &= s \lambda R - (\tau + \gamma) I\\
+\frac{dA}{dt} &= (1 - s) \lambda R - (\delta + \gamma) A\\
+\frac{dB}{dt} &= p \tau I\\
+\frac{dU}{dt} &= \gamma (T + R + I + A)
+\end{aligned}
+(\#eq:model)
+\end{equation}
+
+We solve these ODEs numerically in Stan as the analytic solution required finding roots
+
+The likelihood for observation is
+
+\begin{equation}
+\begin{aligned}
+P(Y = y | \lambda) &= \frac{dB}{dt}\bigg\rvert_{t = y} \\
+\end{aligned}
+(\#eq:likelihood-obs)
+\end{equation}
+
+The likelihood for no observation (dropout/censoring) is
+
+\begin{equation}
+\begin{aligned}
+P(unobserved | \theta) &= \lim_{t \to \infty} U(t) + \lim_{t \to \infty} B(t) - B(D) \\ 
+\end{aligned}
+(\#eq:likelihood-dropout)
+\end{equation}
+
+```{r}
+days_in_year <- 365.25
+time_to_end_date <- days_in_year * 10
+samples <- readRDS(samples_filename) %>%
+  as_tibble() %>%
+  mutate(idx = seq_len(n()))
+N_samples <- nrow(samples)
+par_names <- colnames(samples) %>%
+  setdiff("idx")
+
+simulate_data_coinfection <- function(samples, idx, eval = TRUE) {
+  sim_filename <- paste0(sim_dir_name, "sim_data_coinfection2_", 
+                         make_filename_from_number(idx), ".rds")
+  if(!eval) return(sim_filename)
+  
+  pars <- samples %>%
+    filter(idx == !!idx) %>%
+    mutate(across(starts_with("one_on_"), ~ 1/.x)) %>%
+    rename_with(~ gsub("one_on_", "", .), everything()) %>%
+    as.list()
+  sim_individual <- function() {
+    time_to_event <- 0
+    current_state <- "T"
+    # while not observed or dropped out
+    while(!(current_state %in% c("B", "U")) && time_to_event < time_to_end_date) {
+      if(current_state == "T") {
+        rates <- c(pars$omega, pars$gamma)
+        next_states <- c("R", "U")
+      } else if(current_state == "R") {
+        rates <- c(pars$s * pars$lambda, (1 - pars$s) * pars$lambda, pars$gamma)
+        next_states <- c("I", "A", "U")
+      } else if(current_state == "I") {
+        rates <- c(pars$p * pars$tau, (1 - pars$p) * pars$tau, pars$gamma)
+        next_states <- c("B", "T", "U")
+      } else if(current_state == "A") {
+        rates <- c(pars$delta, pars$gamma)
+        next_states <- c("R", "U")
+      } else {
+        stop("unknown state")
+      }
+      
+      time_to_event <- time_to_event + rexp(1, rate = sum(rates))
+      prob_next_state <- cumsum(rates) / sum(rates)
+      # draw a random number. The next state is the first state with a cumulative sum probability greater than
+      # the random number
+      # Gillespie algorithm
+      current_state <- next_states[prob_next_state > runif(1)][1]
+    }
+    
+    # code time to event as -1 if unobserved
+    time_to_event <- if(current_state == "B" && time_to_event < time_to_end_date) time_to_event else -1
+    time_to_event
+  }
+  
+  # generate time to next event
+  next_times <- replicate(N, sim_individual())
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+
+do_inference <- function(idx, inference_model, eval) {
+  sim_filename <- simulate_data_coinfection(idx = idx, eval = FALSE)
+  fit_filename <- gsub("sim_data", "fit", sim_filename)
+  fit_filename <- gsub(sim_dir_name, dir_name, fit_filename)
+  
+  if(!eval) return(fit_filename)
+  
+  time_between_cases <- readRDS(sim_filename)
+  
+  data_list <- c(list(time_between_cases = time_between_cases,
+                      N = length(time_between_cases),
+                      D = time_to_end_date))
+  
+  fit <- fit_stan_defaults(inference_model, data_list)
+  saveRDS(fit, fit_filename)
+  invisible(NULL)
+}
+```
+
+```{r eval = FALSE}
+inference_model <- "infer_reinfection_dropout"
+inference_model <- rstan::stan_model(get_model_filename(inference_model))
+
+do_inference_partial <- \(idx) do_inference(idx, inference_model, eval = TRUE)
+lapply(seq_len(N_samples), do_inference_partial)
+```
+
+```{r eval = FALSE}
+get_quantiles <- function(idx) {
+  quantile_df <- function(x, probs = c(0.25, 0.5, 0.75)) {
+    tibble(
+      val = quantile(x, probs, na.rm = TRUE),
+      quant = probs
+    )
+  }
+  filename <- do_inference(idx, eval = FALSE)
+  if(!file.exists(filename)) return(NULL)
+  quantiles <- filename %>%
+    readRDS() %>%
+    pluck("fit") %>%
+    as.matrix() %>%
+    as_tibble()
+  if(nrow(quantiles) == 0) return(NULL)
+  quantiles <- quantiles %>%
+    mutate(one_on_gamma = 1 / gamma) %>%
+    select(one_on_lambda, one_on_gamma) %>%
+    pivot_longer(everything(), names_to = "par_name") %>%
+    group_by(par_name) %>%
+    reframe(quantile_df(value)) %>%
+    ungroup() %>%
+    mutate(idx = idx)
+  quantiles
+}
+
+
+quantiles <- lapply(seq_len(N_samples), get_quantiles) %>%
+  bind_rows()
+samples_subset <- samples %>%
+  select(one_on_p_s_lambda, one_on_gamma, idx) %>%
+  rename(one_on_lambda = one_on_p_s_lambda)
+quantiles <- quantiles %>%
+  inner_join(pivot_longer(samples_subset, -idx, names_to = "par_name", values_to = "true_value")) %>%
+  mutate(error = (val - true_value) / true_value * 100)
+saveRDS(quantiles, paste0(dir_name, "quantiles_coinfection3.rds"))
+```
+
+```{r abs-error, fig.cap = "Median and IQR of inferred values.", fig.width = 5, fig.height = 2.5}
+quantiles <- readRDS(paste0(dir_name, "quantiles_coinfection3.rds"))
+
+par_ranges <- tibble(par_name = rep(c("one_on_lambda", 
+                                      "one_on_gamma"),
+                                    each = 2),
+                     value = c(1/0.03, 1/2e-4,
+                               0, 5000))
+
+quantiles %>%
+  select(par_name, quant, val, true_value) %>%
+  pivot_wider(names_from = quant, values_from = val) %>%
+  ggplot(aes(x = true_value)) +
+  facet_wrap(~par_name, scales = "free") +
+  geom_errorbar(aes(ymin = `0.25`, ymax = `0.75`)) +
+  geom_point(aes(y = `0.5`)) +
+  geom_line(data = par_ranges, aes(x = value, y = value), linetype = "dotted") +
+  theme_bw() +
+  ylab("Inferred value") +
+  xlab("True value") +
+  theme(aspect.ratio = 1)
+```
+Model misspecification leads to a slight overestimate of the time to observed symptomatic re-infection.  The time to dropout seems fine. It looks like some inferences did not converge?
+
+```{r error, fig.width = 5, fig.height = 2.5}
+g <- quantiles %>%
+  select(par_name, quant, val, true_value) %>%
+  mutate(error = (val - true_value)/ true_value * 100) %>%
+  pivot_wider(names_from = quant, values_from = error) %>%
+  ggplot(aes(x = true_value)) +
+  facet_wrap(~par_name, scales = "free") +
+  geom_errorbar(aes(ymin = `0.25`, ymax = `0.75`)) +
+  geom_point(aes(y = `0.5`)) +
+  geom_hline(yintercept = 0, linetype = "dotted") +
+  theme_bw() +
+  ylab("% error")
+g
+g + coord_cartesian(ylim = c(-200, 200))
+```
+
+check out the ones at the top of the prior:
+
+```{r}
+top_indices <- quantiles %>%
+  filter(par_name == "one_on_lambda", quant == 0.5, val > 4e3, true_value < 3e3) %>%
+  pull(idx)
+
+plot_pairs <- function(idx) {
+  do_inference(idx, eval = FALSE) %>%
+    readRDS() %>%
+    pluck("fit") %>%
+    pairs(pars = c("one_on_lambda", "gamma"))
+}
+
+lapply(top_indices, plot_pairs)
+```
+
+Don't see any divergences/strange behaviour, looks like it's a genuine overestimate? Check out the other parameters:
+
+```{r}
+samples %>%
+  filter(idx %in% top_indices)
+```
+
+Looks like $p$ and $s$ are on the low sides.
+
+```{r}
+samples %>%
+  mutate(is_misestimated = idx %in% top_indices) %>%
+  ggplot(aes(x = p, y = s, colour = is_misestimated)) +
+  geom_point() +
+  theme_bw()
+
+quantiles %>%
+  select(par_name, quant, val, true_value, idx) %>%
+  mutate(error = (val - true_value)/ true_value * 100) %>%
+  filter(quant == .5, par_name == "one_on_lambda") %>%
+  select(idx, error) %>%
+  full_join(samples) %>%
+  ggplot(aes(x = p, y = s, colour = error)) +
+  geom_point() +
+  theme_bw() +
+  # scale_colour_gradientn(colours = c("red", "black", "blue"), values = c(-20, 100, 200))
+  scale_color_gradientn(colours = rainbow(5), limits = c(-20, 200))
+
+quantiles %>%
+  select(par_name, quant, val, true_value, idx) %>%
+  mutate(error = (val - true_value)/ true_value * 100) %>%
+  filter(quant == .5, par_name == "one_on_lambda") %>%
+  select(idx, error) %>%
+  full_join(samples) %>%
+  ggplot(aes(x = p, y = error)) +
+  geom_point() +
+  theme_bw() +
+  coord_cartesian(ylim = c(-20, 200))
+
+quantiles %>%
+  select(par_name, quant, val, true_value, idx) %>%
+  mutate(error = (val - true_value)/ true_value * 100) %>%
+  filter(quant == .5, par_name == "one_on_lambda") %>%
+  select(idx, error) %>%
+  full_join(samples) %>%
+  ggplot(aes(x = s, y = error)) +
+  geom_point() +
+  theme_bw() +
+  coord_cartesian(ylim = c(-20, 200))
+
+
+quantiles %>%
+  select(par_name, quant, val, true_value, idx) %>%
+  mutate(error = (val - true_value)/ true_value * 100) %>%
+  filter(quant == .5, par_name == "one_on_lambda") %>%
+  select(idx, error) %>%
+  full_join(samples) %>%
+  mutate(ps = p * s) %>%
+  ggplot(aes(x = ps, y = error)) +
+  geom_point() +
+  theme_bw() +
+  coord_cartesian(ylim = c(-20, 200))
+
+quantiles %>%
+  select(par_name, quant, val, true_value, idx) %>%
+  mutate(error = (val - true_value)/ true_value * 100) %>%
+  filter(quant == .5, par_name == "one_on_lambda") %>%
+  select(idx, error) %>%
+  full_join(samples) %>%
+  ggplot(aes(x = one_on_p_s_lambda, y = error)) +
+  geom_point() +
+  theme_bw() +
+  coord_cartesian(ylim = c(-20, 200))
+```
+
+Lower values of $s$ lead to overestimation.
+
+And then there is the second branch above the first branch for $1/\lambda$ -- what's going on?
+
+```{r}
+second_branch_indices <- quantiles %>%
+  filter(par_name == "one_on_lambda", quant == 0.5, true_value < 1.5e3, val > 2e3, val < 4e3) %>%
+  pull(idx)
+lapply(second_branch_indices, plot_pairs)
+```
+
+```{r}
+samples %>% filter(idx %in% second_branch_indices)
+```
+
+Can't figure it out... For 23 and 32, $1/\gamma$ is very small so little data on people who haven't dropped out. But 17 looks normal.  With 17, it might be because $s$ is low and so the person goes through many asymptomatic infections delaying the symptomatic infection, until observation happens?
+
+Conclusion: if $s$ is low or $\gamma$ is very high it can bias estimates.
+
+Combine info in the three model fitting approaches:
+
+```{r fig.width = 5, fig.height = 4, fig.cap = "Percentage error in inferred value of one_on_gamma and one_on_lambda across the three fitting methods."}
+quantiles <- readRDS("output/dropout_paper_files1/quantiles_coinfection.rds") %>%
+  mutate(fitting_method = "Exact",
+         par_name = if_else(par_name == "one_on_p_s_lambda", 
+                            "one_on_lambda", par_name))
+quantiles_fix_pars <- readRDS("output/fit_data_coinfection_fix_pars_files1/quantiles_coinfection2.rds") %>%
+  mutate(fitting_method = "Fix parameters",
+         par_name = if_else(par_name == "one_on_p_s_lambda", 
+                            "one_on_lambda", par_name))
+quantiles_misspecification <- readRDS(paste0(dir_name, "quantiles_coinfection3.rds")) %>%
+  mutate(fitting_method = "Simplified model")
+
+g <- bind_rows(quantiles, quantiles_fix_pars, quantiles_misspecification) %>%
+  filter(par_name %in% c("one_on_gamma", "one_on_lambda"), quant == .5) %>%
+  mutate(par_name = case_match(par_name,
+                               "one_on_gamma" ~ "$1/\\gamma$",
+                               "one_on_lambda" ~ "$1/\\lambda$")) %>%
+  ggplot(aes(x = fitting_method, y = error)) +
+  facet_wrap(~par_name, nrow = 1, labeller = label_tex) +
+  geom_boxplot() +
+  geom_hline(yintercept = 0, linetype = "dotted") +
+  theme_bw() +
+  scale_x_discrete(guide = guide_axis(angle = 90)) +
+  xlab("") +
+  ylab("% error in inferred value")
+g
+```
+
+```{r fig.width = 5, fig.height = 4, fig.cap = "Percentage error in inferred value of one_on_gamma and one_on_lambda across the three fitting methods."}
+g + coord_cartesian(ylim = c(-200, 200))
+```
+
+```{r}
+```

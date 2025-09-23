@@ -1,0 +1,643 @@
+---
+title: "Case study -- cleaning up the story"
+author: "Ada Yan"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r global_options, include=FALSE}
+knitr::opts_chunk$set(warning=FALSE, message=FALSE, echo = FALSE)
+```
+
+```{r include = FALSE}
+rm(list = ls())
+# library(fitdistrplus)
+library(readxl)
+library(tidyverse)
+library(ggforce)
+library(rstan)
+# library(loo)
+options(mc.cores = parallel::detectCores()) # parallelisation of inference
+rstan::rstan_options(auto_write = TRUE) # avoids recompilation of Stan files for inference
+data_dir <- "~/OneDrive - LA TROBE UNIVERSITY/data/indonesia/"
+dir_name <- "case_study_malaria_episodes_files1/"
+if(!dir.exists(dir_name)) dir.create(dir_name)
+source("general_functions.R")
+set.seed(1)
+```
+
+# Model
+
+The equations in the first 14 days are
+
+\begin{equation}
+\begin{aligned}
+\frac{dR}{dt} &= -\gamma R + r_F F\\ 
+\frac{dF}{dt} &= -\gamma F - r_F F\\ 
+\frac{dB}{dt} &= 0\\
+\frac{dV}{dt} &= 0\\
+\frac{dU}{dt} &= \gamma (R + F)\\
+\end{aligned}
+(\#eq:quinine_within_14)
+\end{equation}
+
+
+Note that recrudescence maps to $R$ here (and not to $B$) due to the lack of observation before 14 days.
+
+The solution to the above equations at 14 days are then used as the initial conditions for the following ODE model:
+
+\begin{equation}
+\begin{aligned}
+\frac{dR}{dt} &= -(\lambda_F + \lambda_V + \gamma) R\\ 
+\frac{dF}{dt} &= -(\lambda_F + \lambda_V + \gamma + r_F) F\\ 
+\frac{dB}{dt} &= \lambda_F (R + F) + r_F F\\
+\frac{dV}{dt} &= \lambda_V (R + F)\\
+\frac{dU}{dt} &= \gamma (R + F)
+\end{aligned}
+(\#eq:quinine)
+\end{equation}
+
+The likelihood for observation of a Pf second infection is
+
+\begin{equation}
+\begin{aligned}
+P(Y = y | \theta) &= \frac{dB}{dt}\bigg\rvert_{t = y} \\
+\end{aligned}
+(\#eq:likelihood-obs)
+\end{equation}
+
+The likelihood for observation of a Pv second infection is
+
+\begin{equation}
+\begin{aligned}
+P(Y = y | \theta) &= \frac{dV}{dt}\bigg\rvert_{t = y} \\
+\end{aligned}
+(\#eq:likelihood-vivax)
+\end{equation}
+
+The likelihood for no observation (dropout/censoring) is
+
+\begin{equation}
+\begin{aligned}
+P(unobserved | \theta) &= 1 - B(D) - V(D) \\ 
+\end{aligned}
+(\#eq:likelihood-dropout)
+\end{equation}
+
+```{r eval = FALSE, species-incidence, fig.cap = "Cases by species", fig.width = 5, fig.height = 3}
+# bin by month
+my_data <- read_xlsx(paste0(data_dir, "Timika RSMM Data_2004-2013.xlsx")) %>% 
+  mutate(DOA = as.Date(DOA)) %>%
+  rename(date = DOA) %>%
+  mutate(Treatment = case_match(Treatment,
+                                2 ~ "Quinine",
+                                4 ~ "DHP",
+                                .default = "Other"),
+         Species = case_match(Species, 
+                              1 ~ "Pf",
+                              2 ~ "Pv",
+                              3 ~ "PO",
+                              4 ~ "Pm",
+                              5 ~ "Mix"),
+         case_idx = seq_len(n())) %>%
+  select(case_idx, everything())
+
+my_data %>%
+  mutate(date = floor_date(date, 'month'),
+         Species = if_else(Species == "Pf", "Pf", "Other"),
+         Species = factor(Species, levels = c("Pf", "Other"))) %>%
+  count(date, Species) %>%
+  group_by(date) %>%
+  ggplot(aes(x = date, y = n, color = Species, group = Species)) +
+  geom_line() +
+  theme_bw() +
+  ylab("Number of cases") +
+  expand_limits(y = 0) +
+  scale_x_date("Year", date_breaks = "1 year", date_labels = "%Y") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+```
+
+```{r eval = FALSE}
+
+
+first_Pf_cases <- my_data %>%
+  filter(Species == "Pf", Treatment != "Other") %>%
+  group_by(HRN) %>%
+  slice_head(n = 1) %>%
+  ungroup() %>%
+  select(HRN, date, case_idx) %>%
+  rename(first_Pf_case_idx = case_idx,
+         first_date = date)
+
+successive_cases <- my_data %>%
+  inner_join(first_Pf_cases) %>%
+  filter(case_idx >= first_Pf_case_idx) %>%
+  group_by(HRN) %>%
+  slice_head(n = 2) %>%
+  ungroup()
+
+get_time_between_cases <- function(date) {
+  if(length(date) == 2) {
+    return(diff(date))
+  } else {
+    return(end_date_data - date)
+  }
+}
+
+time_between_cases <- successive_cases %>%
+  group_by(HRN) %>%
+  summarise(time_between_cases = get_time_between_cases(date),
+            status = case_when(
+              length(HRN) == 1 ~ 0,
+              Species[2] %in% c("Pf", "Mix") ~ 1,
+              .default = 2
+            ),
+            first_treatment = Treatment[1],
+            date = first_date[1])
+saveRDS(time_between_cases, "time_between_cases_competing_risk.rds")
+```
+
+```{r}
+N_samples <- 100
+malaria_episode_t <- 14 # time since first presentation which is counted as the same malaria episode
+time_between_cases <- readRDS("time_between_cases_competing_risk.rds")
+```
+
+```{r}
+do_inference <- function(treatment, time_between_cases, inference_model, eval = TRUE) {
+  fit_filename <- paste0(dir_name, "fit_", treatment, "_all_pars.rds")
+  if(!eval) return(fit_filename)
+  
+  
+  time_between_cases <- time_between_cases %>%
+    filter(first_treatment == treatment)
+  
+  data_list <- time_between_cases %>%
+    filter(status != 0 | time_between_cases > malaria_episode_t) %>% 
+    # cases < 14 days before the end of the dataset don't tell us anything 
+    # as they cannot have a second observation by definition
+    select(time_between_cases, status) %>%
+    mutate(time_between_cases = as.numeric(time_between_cases)) %>%
+    as.list()
+  
+  data_list <- c(data_list, list(N = length(data_list$status),
+                                 malaria_episode_t = malaria_episode_t))
+  
+  fit <- fit_stan_defaults(inference_model, data_list)
+  saveRDS(fit, fit_filename)
+  invisible(NULL)
+}
+```
+
+```{r eval = FALSE}
+inference_model <- "malaria_episode"
+inference_model <- rstan::stan_model(get_model_filename(inference_model))
+do_inference("DHP", time_between_cases, inference_model, eval = TRUE)
+do_inference("Quinine", time_between_cases, inference_model, eval = TRUE)
+```
+
+```{r fig.width = 8, fig.height = 4}
+get_fit <- function(treatment) {
+  do_inference(treatment, eval = FALSE) %>%
+    readRDS() %>%
+    pluck("fit") %>%
+    as.matrix() %>%
+    as_tibble() %>%
+    select(one_on_lambda_F, one_on_lambda_V, gamma, one_on_r_F, p_D) %>%
+    # mutate(one_on_gamma = 1/gamma) %>%
+    # select(-gamma) %>%
+    pivot_longer(everything(), names_to = "parameter", values_to = "value") %>%
+    mutate(treatment = !!treatment)
+  
+}
+
+latex_par_names <- function(my_tibble) {
+  my_tibble %>%
+    mutate(parameter = case_match(parameter,
+                                  "one_on_lambda_F" ~ "$1/\\lambda_F$ (days)",
+                                  "one_on_lambda_V" ~ "$1/\\lambda_V$ (days)",
+                                  "gamma" ~ "$\\gamma$ (1/day)",
+                                  "one_on_r_F" ~ "$1/r_F$ (days)",
+                                  "p_D" ~ "$p_D$"
+    ))
+}
+
+treatments <- c("Quinine", "DHP")
+fits <- lapply(treatments, get_fit) %>%
+  bind_rows() %>%
+  mutate(treatment = factor(treatment, levels = treatments)) %>%
+  latex_par_names()
+
+priors <- tibble(parameter = rep(c("one_on_lambda_F", "one_on_lambda_V", "gamma", "one_on_r_F", "p_D"), each = 2),
+                 value = c(1/0.03, 1/2e-4,  1/0.03, 1/2e-4, 0, 0.01, 14, 200, 0, 1)) %>%
+  latex_par_names
+
+fits %>%
+  ggplot() +
+  facet_wrap(~parameter, nrow = 2, scales = "free", labeller = label_tex) +
+  geom_density(aes(x = value, fill = treatment, color = treatment), alpha = .3) +
+  geom_blank(data = priors, aes(x = value)) +
+  theme_bw() +
+  guides(x =  guide_axis(angle = 90)) +
+  theme(legend.title = element_blank()) +
+  ylab("Probability density")
+```
+
+```{r}
+(sum_stats <- fits %>%
+   group_by(parameter, treatment) %>%
+   summarise(lower = quantile(value, probs = 0.025),
+             median = quantile(value, probs = 0.5),
+             upper = quantile(value, probs = 0.975)))
+
+(inverse_sum_stats <- sum_stats %>%
+    mutate(across(where(is.numeric), ~ 1/.x)))
+```
+
+Posterior predictive checks:
+```{r eval = FALSE}
+get_fitted_pars <- function(treatment) {
+  fitted_pars <- do_inference(treatment, eval = FALSE) %>%
+    readRDS() %>%
+    pluck("fit") %>%
+    as.matrix() %>%
+    as_tibble() %>%
+    # select(all_of(par_names_idx)) %>%
+    slice_sample(n = N_samples) %>%
+    mutate(idx = seq_len(N_samples))
+  
+  saveRDS(fitted_pars, paste0(dir_name, "sampled_pars_", treatment, ".rds"))
+}
+
+lapply(treatments, get_fitted_pars)
+```
+
+```{r}
+
+# simulate infections for a single individual
+sim_individual <- function(lambda_F, lambda_V, gamma, p_D, r_F, start_time) {
+  # initialise simulation
+  end_date_data <- as.Date("2013-12-31")
+  current_time <- start_time
+  
+  status <- 4 # non-terminating event
+  
+  # determine whether treatment was successful
+  treatment_success <- rbinom(1, 1, p_D)
+  
+  while(status == 4) { # while end condition not met
+    event_rates <- c(lambda_F, lambda_V, gamma)
+    if(!treatment_success) event_rates <- c(event_rates, r_F)
+    
+    # time to next event
+    next_event_time <- rexp(1, sum(event_rates))
+    current_time <- current_time + next_event_time
+    
+    # determine which the next event is
+    outcome <- sample.int(length(event_rates), 1, prob = event_rates / sum(event_rates))
+    if(outcome == 1) {
+      status <- 1
+    } else if(outcome == 2) {
+      status <- 2
+    } else if(outcome == 3) {
+      status <- 0
+    } else {
+      status <- 1
+    }
+    
+    # if in single malaria episode, route back to R
+    if(current_time - start_time <= malaria_episode_t) {
+      status <- 4
+      treatment_success <- TRUE
+    }
+  }
+  
+  if(current_time > end_date_data || status == 0) { # dropout or final time past end date
+    status <- 0
+    current_time <- end_date_data
+  }
+  
+  tibble(time_between_cases = current_time - start_time,
+         status = status)
+}
+
+simulate_data_posterior <- function(time_between_cases_in, treatment, idx, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_separate_fits_", treatment, "_", idx, ".rds")
+  if(!eval) return(sim_filename)
+  end_date_data <- as.Date("2013-12-31")
+  
+  fitted_pars <- paste0(dir_name, "sampled_pars_", treatment, ".rds") %>%
+    readRDS() %>%
+    filter(idx == !!idx)
+  
+  lambda_F <- fitted_pars[["lambda_F"]]
+  lambda_V <- fitted_pars[["lambda_V"]]
+  gamma <- fitted_pars[["gamma"]]
+  p_D <- fitted_pars[["p_D"]]
+  r_F <- fitted_pars[["r_F"]]
+  
+  start_time <- time_between_cases_in %>% 
+    filter(first_treatment == treatment) %>%
+    pull(date)
+  
+  time_between_cases <- lapply(start_time, \(x) sim_individual(lambda_F, lambda_V, gamma, p_D, r_F, x)) %>%
+    bind_rows()
+  
+  saveRDS(time_between_cases, sim_filename)
+  invisible(time_between_cases)
+}
+```
+
+```{r eval = FALSE}
+parallel::mclapply(seq_len(N_samples), \(x) simulate_data_posterior(time_between_cases, "Quinine", x, eval = TRUE)) %>%
+  bind_rows()
+parallel::mclapply(seq_len(N_samples), \(x) simulate_data_posterior(time_between_cases, "DHP", x, eval = TRUE)) %>%
+  bind_rows()
+```
+```{r}
+get_predictions <- function(treatment, joint_inference) {
+  
+  sim_fn <- if(joint_inference) simulate_data_posterior_full else simulate_data_posterior
+  
+  get_sims <- function(idx) {
+    sim_fn(treatment = treatment, idx = idx, eval = FALSE) %>%
+      readRDS() %>%
+      mutate(idx = !!idx)
+  }
+  
+  sims <- lapply(seq_len(N_samples), get_sims) %>%
+    bind_rows()
+  
+  results <- time_between_cases %>%
+    filter(first_treatment == treatment) %>%
+    mutate(idx = 0) %>%
+    select(time_between_cases, status, idx) %>%
+    bind_rows(sims)
+  
+  # plot_KM <- function(results) {
+  fit <-  survival::survfit(Surv(time_between_cases, status, type="mstate") ~ idx, data = results)
+  # fit2 <-  cmprsk::cuminc(results$time, results$status, results$idx)
+  initial_plot <- survminer::ggcompetingrisks(fit, multiple_panels = FALSE, ggtheme = theme_minimal())
+  plot_data <- initial_plot$data
+  plot_data$is_data <- plot_data$strata == "idx=0"
+  
+  append_species_treatment <- function(my_data) {
+    my_data %>%
+      mutate(species = if_else(event == "1", "P. falciparum", "Other species"),
+             species = factor(species, levels = c("P. falciparum", "Other species")),
+             treatment = !!treatment)
+  }
+  
+  my_data <- plot_data %>%
+    filter(is_data, event != "(s0)") %>%
+    append_species_treatment() %>%
+    select(times, value, species, treatment)
+  
+  # by default the risk curves for different simulations are calculated at different timepoints,
+  # use interpolation to unify so we can calculate CIs
+  interpolation_times <- my_data$times
+  
+  interpolate_df <- function(x, y) {
+    approx(x,y, interpolation_times) %>% as_tibble()
+  }
+  
+  my_CIs <- plot_data %>%
+    filter(!is_data, event != "(s0)") %>%
+    group_by(event, strata) %>%
+    reframe(interpolate_df(times, value)) %>%
+    rename(times = x, value = y) %>%
+    drop_na() %>%
+    group_by(times, event) %>%
+    summarise(lower = quantile(value, .025),
+              upper = quantile(value, .975)) %>%
+    append_species_treatment() %>%
+    select(times, lower, upper, species, treatment)
+  
+  list(my_data = my_data, my_CIs = my_CIs)
+  
+}
+
+# a <- get_predictions("Quinine")
+```
+
+```{r eval = FALSE}
+my_data <- lapply(treatments, get_predictions, joint_inference = FALSE)
+saveRDS(my_data, paste0(dir_name, "separate_predictions.rds"))
+```
+
+```{r predictions, fig.cap = "Time to next observed infection distribution predicted by sampled model parameters.", fig.width = 6, fig.height = 3}
+plot_predictions <- function(filename) {
+  my_data <- readRDS(filename)
+  
+  my_CIs <- lapply(my_data, \(x) x$my_CIs) %>%
+    bind_rows()
+  
+  my_data <- lapply(my_data, \(x) x$my_data) %>%
+    bind_rows()
+  ggplot(my_data, aes(x = times)) +
+    facet_wrap(~treatment, nrow = 1) +
+    geom_ribbon(data = my_CIs, aes(ymin = lower, ymax = upper, fill = species)) +
+    geom_line(aes(y = value, colour = species)) +
+    theme_bw() +
+    xlab("Time (days)") +
+    ylab("Cumulative risk of recurrence") +
+    scale_color_manual(values = c("P. falciparum" = "red", 
+                                  "Other species" = "blue")) +
+    scale_fill_manual(values = c("P. falciparum" = "pink", 
+                                 "Other species" = "lightblue")) +
+    # scale_alpha_manual(values = c("Prediction" = 0, "Data" = 1)) +
+    theme(legend.title=element_blank()) +
+    labs(color = "") +
+    coord_cartesian(ylim = c(0, 1))
+}
+
+plot_predictions(paste0(dir_name, "separate_predictions.rds"))
+```
+```{r fig.width=6, fig.height = 3}
+plot_predictions_facet_by_species <- function(filename) {
+  my_data <- readRDS(filename)
+  
+  my_CIs <- lapply(my_data, \(x) x$my_CIs) %>%
+    bind_rows()
+  
+  my_data <- lapply(my_data, \(x) x$my_data) %>%
+    bind_rows()
+  ggplot(my_data, aes(x = times)) +
+    facet_wrap(~species, nrow = 1) +
+    geom_ribbon(data = my_CIs, aes(ymin = lower, ymax = upper, fill = treatment), alpha = 0.3) +
+    geom_line(aes(y = value, colour = treatment)) +
+    theme_bw() +
+    xlab("Time (days)") +
+    ylab("Cumulative risk of recurrence") +
+    scale_color_manual(values = c("Quinine" = "red", 
+                                  "DHP" = "blue")) +
+    scale_fill_manual(values = c("Quinine" = "red", 
+                                 "DHP" = "blue"),
+                      guide = "none") +
+    # scale_alpha_manual(values = c("Prediction" = 0, "Data" = 1)) +
+    theme(legend.title=element_blank()) +
+    labs(color = "")
+}
+
+plot_predictions_facet_by_species(paste0(dir_name, "separate_predictions.rds"))
+plot_predictions_facet_by_species(paste0(dir_name, "separate_predictions.rds")) +
+  coord_cartesian(xlim = c(0, 365))
+```
+
+# Joint inference
+
+```{r}
+do_joint_inference <- function(treatments, time_between_cases, inference_model, eval = TRUE) {
+  fit_filename <- paste0(dir_name, "case_study_joint_inference.rds")
+  if(!eval) return(fit_filename)
+  
+  make_data_list <- function(treatment) {
+    time_between_cases <- time_between_cases %>%
+      filter(first_treatment == treatment)
+    
+    data_list <- time_between_cases %>%
+      filter(status != 0 | time_between_cases > malaria_episode_t) %>% 
+      # cases < 14 days before the end of the dataset don't tell us anything 
+      # as they cannot have a second observation by definition
+      select(time_between_cases, status) %>%
+      mutate(time_between_cases = as.numeric(time_between_cases)) %>%
+      as.list()
+    
+    data_list <- c(data_list, list(N = length(data_list$status)))
+    data_list
+  }
+  
+  data_lists <- lapply(treatments, make_data_list)
+  
+  N <- vnapply(data_lists, \(x) x$N) %>% max()
+  M <- length(treatments)
+  status <- time_between_cases <- matrix(-1, nrow = M, ncol = N)
+  for(i in 1:M) {
+    status[i, seq_len(data_lists[[i]]$N)] <- data_lists[[i]]$status
+    time_between_cases[i, seq_len(data_lists[[i]]$N)] <- data_lists[[i]]$time_between_cases
+  }
+  
+  data_list <- list(M = M,
+                    N = N,
+                    time_between_cases = time_between_cases,
+                    status = status,
+                    malaria_episode_t = malaria_episode_t)
+  browser()
+  fit <- fit_stan_defaults(inference_model, data_list)
+  saveRDS(fit, fit_filename)
+  invisible(NULL)
+}
+```
+
+```{r eval = FALSE}
+inference_model <- "malaria_episode_joint_inference"
+inference_model <- rstan::stan_model(get_model_filename(inference_model))
+do_joint_inference(treatments, time_between_cases, inference_model, eval = TRUE)
+```
+
+```{r fig.width = 8, fig.height = 4}
+# for some reason a previous version of the code assigned DHP to treatment 1
+# to fix
+fit <- do_joint_inference(eval = FALSE) %>%
+  readRDS() %>%
+  pluck("fit") %>%
+  as.matrix() %>%
+  as_tibble() %>%
+  select(one_on_lambda_F, one_on_lambda_V, gamma, `one_on_r_F[1]`, `one_on_r_F[2]`, `p_D[1]`, `p_D[2]`) %>%
+  pivot_longer(everything(), names_to = "parameter", values_to = "value") %>%
+  mutate(treatment = if_else(str_ends(parameter, "\\[2\\]"), "Quinine", "Treatment-independent"),
+         treatment = if_else(str_ends(parameter, "\\[1\\]"), "DHP", treatment),
+         parameter = gsub("[1]", "", parameter, fixed = TRUE),
+         parameter = gsub("[2]", "", parameter, fixed = TRUE)) %>%
+  latex_par_names()
+
+fit %>%
+  ggplot() +
+  facet_wrap(~parameter, nrow = 2, scales = "free", labeller = label_tex) +
+  geom_density(aes(x = value, fill = treatment, color = treatment), alpha = .3) +
+  # geom_density(aes(x = value), alpha = .3) +
+  geom_blank(data = priors, aes(x = value)) +
+  theme_bw() +
+  guides(x =  guide_axis(angle = 90)) +
+  theme(legend.title = element_blank()) +
+  ylab("Probability density") +
+  xlab("Parameter value")
+```
+
+```{r}
+N_samples <- 100
+```
+
+```{r eval = FALSE}
+fitted_pars <- do_joint_inference(treatment, eval = FALSE) %>%
+  readRDS() %>%
+  pluck("fit") %>%
+  as.matrix() %>%
+  as_tibble() %>%
+  # select(all_of(par_names_idx)) %>%
+  slice_sample(n = N_samples) %>%
+  mutate(idx = seq_len(N_samples))
+saveRDS(fitted_pars, paste0(dir_name, "sampled_joint_inference_pars.rds"))
+```
+
+```{r}
+fitted_pars <- readRDS(paste0(dir_name, "sampled_joint_inference_pars.rds"))
+
+simulate_data_posterior_full <- function(fitted_pars, time_between_cases_in, treatment, idx, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_full_", treatment, "_", idx, ".rds")
+  if(!eval) return(sim_filename)
+  
+  treatment_idx <- if(treatment == "Quinine") 1 else 2
+  par_names_idx <- c("lambda_F", "lambda_V", "gamma", paste0("r_F[", treatment_idx, "]"), paste0("p_D[", treatment_idx, "]"))
+  N_samples <- 100
+  
+  fitted_pars <- fitted_pars %>%
+    filter(idx == !!idx) %>%
+    rename_with(~ gsub(paste0("[", treatment_idx, "]"), "", .x, fixed = TRUE))
+  
+  lambda_F <- fitted_pars[["lambda_F"]]
+  lambda_V <- fitted_pars[["lambda_V"]]
+  gamma <- fitted_pars[["gamma"]]
+  p_D <- fitted_pars[["p_D"]]
+  r_F <- fitted_pars[["r_F"]]
+  
+  start_time <- time_between_cases_in %>% 
+    filter(first_treatment == treatment) %>%
+    pull(date)
+  
+  time_between_cases <- lapply(start_time, \(x) sim_individual(lambda_F, lambda_V, gamma, r_F, p_D, x)) %>%
+    bind_rows()
+  # the approach where we only save the cumulative risk doesn't work due to staggered end times
+  # risk <- lapply(plot_times, interpolate_risk, KM_data = time_between_cases) %>%
+  #   bind_rows() %>%
+  #   mutate(idx = !!idx)
+  saveRDS(time_between_cases, sim_filename)
+  invisible(time_between_cases)
+}
+
+```
+
+```{r eval = FALSE}
+lapply(seq_len(N_samples), \(x) simulate_data_posterior_full(fitted_pars, time_between_cases, "Quinine", x, eval = TRUE)) %>%
+  bind_rows()
+lapply(seq_len(N_samples), \(x) simulate_data_posterior_full(fitted_pars, time_between_cases, "DHP", x, eval = TRUE)) %>%
+  bind_rows()
+```
+
+```{r eval = FALSE}
+my_data <- lapply(treatments, get_predictions, joint_inference = TRUE)
+saveRDS(my_data, paste0(dir_name, "joint_predictions.rds"))
+```
+
+```{r fig.width=6, fig.height = 3}
+plot_predictions(paste0(dir_name, "joint_predictions.rds"))
+```
+
+```{r fig.width = 6, fig.height = 3}
+plot_predictions_facet_by_species(paste0(dir_name, "joint_predictions.rds"))
+plot_predictions_facet_by_species(paste0(dir_name, "joint_predictions.rds")) +
+  coord_cartesian(xlim = c(0, 365))
+```
+
+```{r}
+```

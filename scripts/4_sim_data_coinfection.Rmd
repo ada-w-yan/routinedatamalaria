@@ -1,0 +1,161 @@
+---
+title: "Simulate data where coinfection is possible"
+author: "Ada Yan"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r global_options, include=FALSE}
+knitr::opts_chunk$set(warning=FALSE, message=FALSE, echo = FALSE)
+```
+
+
+\begin{equation}
+\begin{aligned}
+\frac{dT}{dt} &= (1 - p) \tau I - (\omega + \gamma) T\\
+\frac{dR}{dt} &= \omega T + \delta A - (\lambda + \gamma) R \\
+\frac{dI}{dt} &= s \lambda R - (\tau + \gamma) I\\
+\frac{dA}{dt} &= (1 - s) \lambda R - (\delta + \gamma) A\\
+\frac{dB}{dt} &= p \tau I\\
+\frac{dU}{dt} &= \gamma (T + R + I + A)
+\end{aligned}
+(\#eq:model)
+\end{equation}
+
+```{r include = FALSE}
+rm(list = ls())
+library(tidyverse)
+dir_name <- "output/dropout_paper_files1/"
+if(!dir.exists(dir_name)) dir.create(dir_name)
+source("general_functions.R")
+set.seed(1)
+samples_filename <- paste0(dir_name, "samples_coinfection2.rds")
+```
+
+```{r}
+days_in_year <- 365.25
+# calc_lambda <- function(mean_time) 1 / mean_time / days_in_year
+N <- 1000
+time_to_end_date <- days_in_year * 10
+N_samples <- 100
+
+# define parameters and their ranges
+par_names <- c("one_on_p_s_lambda", "one_on_gamma", "p", "s", "one_on_omega", "one_on_tau", "one_on_delta")
+par_ranges <- matrix(c(1/0.03, 1/2e-4,
+                       0, 10*days_in_year,
+                       0, 1,
+                       0, 1,
+                       1, 14,
+                       .5, 5,
+                       30., 180.),
+                     nrow = 2)
+colnames(par_ranges) <- par_names
+rownames(par_ranges) <- c("min", "max")
+```
+
+```{r eval = FALSE}
+samples <- lhs::randomLHS(N_samples, length(par_names))
+colnames(samples) <- par_names
+
+
+scale_samples <- function(vec, bounds) {
+  vec * diff(bounds) + bounds[1]
+}
+
+for(i in par_names) {
+  samples[,i] <- scale_samples(samples[,i], par_ranges[,i])
+}
+saveRDS(samples, samples_filename)
+```
+
+```{r}
+samples <- readRDS(samples_filename) %>%
+  as_tibble() %>%
+  mutate(idx = seq_len(n()))
+
+simulate_data_coinfection <- function(samples, idx, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_coinfection2_", 
+                         make_filename_from_number(idx), ".rds")
+  if(!eval) return(sim_filename)
+  
+  pars <- samples %>%
+    filter(idx == !!idx) %>%
+    mutate(across(starts_with("one_on_"), ~ 1/.x)) %>%
+    rename_with(~ gsub("one_on_", "", .), everything()) %>%
+    mutate(lambda = p_s_lambda / p / s) %>%
+    select(-p_s_lambda) %>%
+    as.list()
+  sim_individual <- function() {
+    time_to_event <- 0
+    current_state <- "T"
+    # while not observed or dropped out
+    while(!(current_state %in% c("B", "U")) && time_to_event < time_to_end_date) {
+      if(current_state == "T") {
+        rates <- c(pars$omega, pars$gamma)
+        next_states <- c("R", "U")
+      } else if(current_state == "R") {
+        rates <- c(pars$s * pars$lambda, (1 - pars$s) * pars$lambda, pars$gamma)
+        next_states <- c("I", "A", "U")
+      } else if(current_state == "I") {
+        rates <- c(pars$p * pars$tau, (1 - pars$p) * pars$tau, pars$gamma)
+        next_states <- c("B", "T", "U")
+      } else if(current_state == "A") {
+        rates <- c(pars$delta, pars$gamma)
+        next_states <- c("R", "U")
+      } else {
+        stop("unknown state")
+      }
+      
+      time_to_event <- time_to_event + rexp(1, rate = sum(rates))
+      prob_next_state <- cumsum(rates) / sum(rates)
+      # draw a random number. The next state is the first state with a cumulative sum probability greater than
+      # the random number
+      # Gillespie algorithm
+      current_state <- next_states[prob_next_state > runif(1)][1]
+    }
+    
+    # code time to event as -1 if unobserved
+    time_to_event <- if(current_state == "B" && time_to_event < time_to_end_date) time_to_event else -1
+    time_to_event
+  }
+  
+  # generate time to next event
+  next_times <- replicate(N, sim_individual())
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+```
+
+```{r eval = FALSE}
+invisible(lapply(seq_len(N_samples), simulate_data_coinfection, samples = samples))
+```
+
+```{r}
+samples %>%
+  # mutate(one_on_gamma = 1 / gamma) %>%
+  ggplot(aes(x = one_on_p_s_lambda, y = one_on_gamma)) +
+  geom_point() + coord_cartesian(ylim = c(0, 5000))
+```
+
+```{r}
+plot_KM <- function(idx) {
+    KM_data <- simulate_data_coinfection(samples, idx, eval = FALSE) %>%
+    readRDS() %>%
+    enframe(name = NULL, value = "time_between_cases") %>%
+    mutate(status = as.numeric(time_between_cases > 0),
+           time_between_cases = if_else(time_between_cases > 0, time_between_cases, time_to_end_date))
+  fit <- survminer::surv_fit(Surv(time_between_cases, status) ~ 0, data = KM_data)
+  survminer::ggsurvplot(fit,
+                        ggtheme = theme_minimal(),
+                        censor = FALSE) +
+    xlab("Time (days)") +
+    ggtitle(idx)
+}
+```
+
+```{r KM-model1, fig.cap = "Kaplan-Meier curves.", fig.width = 3, fig.height = 3}
+lapply(seq_len(N_samples), plot_KM)
+```
+
+```{r}
+```

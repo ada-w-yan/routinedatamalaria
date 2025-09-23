@@ -1,0 +1,347 @@
+---
+title: "Fitting model to data where coinfection is possible"
+author: "Ada Yan"
+date: "`r Sys.Date()`"
+output: bookdown::html_document2
+---
+
+```{r global_options, include=FALSE}
+knitr::opts_chunk$set(warning=FALSE, message=FALSE, echo = FALSE)
+```
+
+```{r include = FALSE}
+rm(list = ls())
+# library(fitdistrplus)
+library(tidyverse)
+library(ggforce)
+library(rstan)
+options(mc.cores = parallel::detectCores()) # parallelisation of inference
+rstan::rstan_options(auto_write = TRUE) # avoids recompilation of Stan files for inference
+dir_name <- "output/dropout_paper_files1/"
+if(!dir.exists(dir_name)) dir.create(dir_name)
+samples_filename <- paste0(dir_name, "samples_coinfection2.rds")
+source("general_functions.R")
+set.seed(1)
+```
+
+\begin{equation}
+\begin{aligned}
+\frac{dT}{dt} &= (1 - p) \tau I - (\omega + \gamma) T\\
+\frac{dR}{dt} &= \omega T + \delta A - (\lambda + \gamma) R \\
+\frac{dI}{dt} &= s \lambda R - (\tau + \gamma) I\\
+\frac{dA}{dt} &= (1 - s) \lambda R - (\delta + \gamma) A\\
+\frac{dB}{dt} &= p \tau I\\
+\frac{dU}{dt} &= \gamma (T + R + I + A)
+\end{aligned}
+(\#eq:model)
+\end{equation}
+
+We solve these ODEs numerically in Stan as the analytic solution required finding roots
+
+The likelihood for observation is
+
+\begin{equation}
+\begin{aligned}
+P(Y = y | \lambda) &= \frac{dB}{dt}\bigg\rvert_{t = y} \\
+\end{aligned}
+(\#eq:likelihood-obs)
+\end{equation}
+
+The likelihood for no observation (dropout/censoring) is
+
+\begin{equation}
+\begin{aligned}
+P(unobserved | \theta) &= \lim_{t \to \infty} U(t) + \lim_{t \to \infty} B(t) - B(D) \\ 
+\end{aligned}
+(\#eq:likelihood-dropout)
+\end{equation}
+
+```{r}
+days_in_year <- 365.25
+time_to_end_date <- days_in_year * 10
+samples <- readRDS(samples_filename) %>%
+  as_tibble() %>%
+  mutate(idx = seq_len(n()))
+N_samples <- nrow(samples)
+par_names <- colnames(samples) %>%
+  setdiff("idx")
+
+simulate_data_coinfection <- function(samples, idx, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_coinfection2_", 
+                         make_filename_from_number(idx), ".rds")
+  if(!eval) return(sim_filename)
+  
+  pars <- samples %>%
+    filter(idx == !!idx) %>%
+    mutate(across(starts_with("one_on_"), ~ 1/.x)) %>%
+    rename_with(~ gsub("one_on_", "", .), everything()) %>%
+    as.list()
+  sim_individual <- function() {
+    time_to_event <- 0
+    current_state <- "T"
+    # while not observed or dropped out
+    while(!(current_state %in% c("B", "U")) && time_to_event < time_to_end_date) {
+      if(current_state == "T") {
+        rates <- c(pars$omega, pars$gamma)
+        next_states <- c("R", "U")
+      } else if(current_state == "R") {
+        rates <- c(pars$s * pars$lambda, (1 - pars$s) * pars$lambda, pars$gamma)
+        next_states <- c("I", "A", "U")
+      } else if(current_state == "I") {
+        rates <- c(pars$p * pars$tau, (1 - pars$p) * pars$tau, pars$gamma)
+        next_states <- c("B", "T", "U")
+      } else if(current_state == "A") {
+        rates <- c(pars$delta, pars$gamma)
+        next_states <- c("R", "U")
+      } else {
+        stop("unknown state")
+      }
+      
+      time_to_event <- time_to_event + rexp(1, rate = sum(rates))
+      prob_next_state <- cumsum(rates) / sum(rates)
+      # draw a random number. The next state is the first state with a cumulative sum probability greater than
+      # the random number
+      # Gillespie algorithm
+      current_state <- next_states[prob_next_state > runif(1)][1]
+    }
+    
+    # code time to event as -1 if unobserved
+    time_to_event <- if(current_state == "B" && time_to_event < time_to_end_date) time_to_event else -1
+    time_to_event
+  }
+  
+  # generate time to next event
+  next_times <- replicate(N, sim_individual())
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+
+do_inference <- function(idx, inference_model, eval) {
+  sim_filename <- simulate_data_coinfection(idx = idx, eval = FALSE)
+  fit_filename <- gsub("sim_data", "fit", sim_filename)
+  
+  if(!eval) return(fit_filename)
+  
+  time_between_cases <- readRDS(sim_filename)
+  
+  observed_cases <- time_between_cases[time_between_cases > 0] %>% sort()
+  n_unobserved <- sum(time_between_cases < 0)
+  data_list <- list(time_between_cases = observed_cases,
+                    n_observed = length(observed_cases),
+                    n_unobserved = n_unobserved,
+                    D = time_to_end_date)
+  
+  fit <- fit_stan_defaults(inference_model, data_list)
+  saveRDS(fit, fit_filename)
+  invisible(NULL)
+}
+```
+
+```{r eval = FALSE}
+inference_model <- "infer_coinfection2"
+inference_model <- rstan::stan_model(get_model_filename(inference_model))
+
+do_inference_partial <- \(idx) do_inference(idx, inference_model, eval = TRUE)
+lapply(seq_len(N_samples), do_inference_partial)
+```
+
+```{r eval = FALSE}
+get_quantiles <- function(idx) {
+  quantile_df <- function(x, probs = c(0.25, 0.5, 0.75)) {
+    tibble(
+      val = quantile(x, probs, na.rm = TRUE),
+      quant = probs
+    )
+  }
+  filename <- do_inference(idx, eval = FALSE)
+  if(!file.exists(filename)) return(NULL)
+  quantiles <- filename %>%
+    readRDS() %>%
+    pluck("fit") %>%
+    as.matrix() %>%
+    as_tibble()
+  if(nrow(quantiles) == 0) return(NULL)
+  quantiles <- quantiles %>%
+    mutate(one_on_gamma = 1 / gamma) %>%
+    select(all_of(par_names)) %>%
+    pivot_longer(everything(), names_to = "par_name") %>%
+    group_by(par_name) %>%
+    reframe(quantile_df(value)) %>%
+    ungroup() %>%
+    mutate(idx = idx)
+  quantiles
+}
+
+quantiles <- lapply(seq_len(N_samples), get_quantiles) %>%
+  bind_rows() %>%
+  inner_join(pivot_longer(samples, -idx, names_to = "par_name", values_to = "true_value")) %>%
+  mutate(error = (val - true_value) / true_value * 100)
+saveRDS(quantiles, paste0(dir_name, "quantiles_coinfection.rds"))
+```
+
+```{r abs-error, fig.cap = "Median and IQR of inferred values.", fig.width = 8, fig.height = 8}
+quantiles <- readRDS(paste0(dir_name, "quantiles_coinfection.rds"))
+
+latex_par_names <- function(my_tibble) {
+  my_tibble %>%
+    mutate(par_name = case_match(par_name,
+                                 "one_on_p_s_lambda" ~ "$1/(p s \\lambda)$",
+                                 "one_on_gamma" ~ "$1/\\gamma$",
+                                 "p" ~ "$p$",
+                                 "s" ~ "$s$",
+                                 "one_on_omega" ~ "$1/\\omega$",
+                                 "one_on_tau" ~ "$1/\\tau$",
+                                 "one_on_delta" ~ "$1/\\delta$"))
+}
+
+par_ranges <- tibble(par_name = rep(c("one_on_p_s_lambda", 
+                                      "one_on_gamma", 
+                                      "p", 
+                                      "s", 
+                                      "one_on_omega", 
+                                      "one_on_tau", 
+                                      "one_on_delta"),
+                                    each = 2),
+                     value = c(1/0.03, 1/2e-4,
+                               0, 10*days_in_year,
+                               0, 1,
+                               0, 1,
+                               1, 14,
+                               .5, 5,
+                               30., 180.)) %>%
+  latex_par_names()
+
+quantiles %>%
+  select(par_name, quant, val, true_value) %>%
+  latex_par_names() %>%
+  pivot_wider(names_from = quant, values_from = val) %>%
+  ggplot(aes(x = true_value)) +
+  facet_wrap(~par_name, scales = "free", labeller = label_tex) +
+  geom_errorbar(aes(ymin = `0.25`, ymax = `0.75`)) +
+  geom_point(aes(y = `0.5`)) +
+  geom_blank(data = par_ranges, aes(x = value, y = value)) +
+  geom_line(data = par_ranges, aes(x = value, y = value), linetype = "dotted") +
+  theme_bw() +
+  xlab("True value") +
+  ylab("Inferred value") +
+  theme(aspect.ratio = 1)
+```
+
+Try some different ways of plotting:
+
+```{r error, fig.width = 8, fig.height = 8, fig.cap = "True value (x-axis) vs. 95% CI for percentage error in inferred value (y-axis), for different model parameters. The shaded area represents the bounds in the percentage error due to the bounds of the prior distribution."}
+# sample 100 true values within min and max and calculate the bounds of the error for these true values
+par_ranges_wide <- par_ranges %>%
+  mutate(range = rep(c("lower", "upper"), n() / 2)) %>%
+  pivot_wider(names_from = range, values_from = value) %>%
+  expand_grid(value = seq(0, 1, length.out = 100)) %>%
+  mutate(value = (upper - lower) * value + lower,
+         error_lower = (lower - value) / value * 100,
+         error_upper = (upper - value) / value * 100)
+
+quantiles %>%
+  select(par_name, quant, error, true_value) %>%
+  pivot_wider(names_from = quant, values_from = error) %>%
+  ggplot(aes(x = true_value)) +
+  facet_wrap(~par_name, scales = "free") +
+  geom_ribbon(data = par_ranges_wide, aes(x = value, ymin = error_lower, ymax = error_upper), fill = "lightgrey") +
+  geom_errorbar(aes(ymin = `0.25`, ymax = `0.75`)) +
+  geom_point(aes(y = `0.5`)) +
+  # geom_blank(data = par_ranges, aes(x = value, y = value)) +
+  # geom_line(data = par_ranges, aes(x = value, y = value), linetype = "dotted") +
+  theme_bw() +
+  xlab("True value") +
+  ylab("Error in inferred value") +
+  coord_cartesian(ylim = c(-200, 200)) +
+  geom_hline(yintercept = 0, linetype = "dotted")
+# theme(aspect.ratio = 1)
+```
+
+```{r fig.widht = 8, fig.height = 3}
+# order parameters from lowest to highest IQR
+IQRs <- quantiles %>%
+  latex_par_names() %>%
+  filter(quant == 0.5) %>%
+  group_by(par_name) %>%
+  summarise(lower = quantile(error, .25),
+            upper = quantile(error, .75)) %>%
+  mutate(IQR = upper - lower) %>%
+  arrange(IQR)
+
+par_order <- IQRs %>%
+  pull(par_name)
+
+quantiles %>%
+  latex_par_names() %>%
+  mutate(par_name = factor(par_name, levels = par_order)) %>%
+  filter(quant == 0.5) %>%
+  ggplot(aes(x = par_name)) +
+  geom_boxplot(aes(y = error)) +
+  coord_cartesian(ylim = c(-200, 200)) +
+  scale_x_discrete(guide = guide_axis(angle = 90), labels = unname(latex2exp::TeX(par_order))) +
+  theme_bw() +
+  ylab("% error in inferred value") +
+  xlab("Parameter")
+```
+
+```{r fig.widht = 8, fig.height = 3}
+quantiles %>%
+  latex_par_names() %>%
+  mutate(par_name = factor(par_name, levels = par_order)) %>%
+  filter(quant == 0.5) %>%
+  ggplot(aes(x = par_name)) +
+  geom_boxplot(aes(y = error)) +
+  scale_x_discrete(guide = guide_axis(angle = 90), labels = unname(latex2exp::TeX(par_order))) +
+  theme_bw() +
+  ylab("% error in inferred value") +
+  xlab("Parameter")
+```
+
+```{r}
+plot_pairs <- function(idx) {
+  do_inference(idx, eval = FALSE) %>%
+    readRDS() %>%
+    pluck("fit") %>%
+    pairs(pars = c("one_on_delta", "one_on_omega", "one_on_tau", "p", "s"))
+}
+
+lapply(c(1, 11), plot_pairs)
+```
+Correlations not apparent (unlike treatment failure case -- why?) and there can be divergences. This might be because the log likelihood is jagged due to solving the ODEs? Might be better with `log_sum_exp`?
+
+```{r}
+get_prop_divergent <- function(idx) {
+  filename <- do_inference(idx, eval = FALSE)
+  if(!file.exists(filename)) return(NULL)
+  fit <- filename %>%
+    readRDS() %>%
+    pluck("fit")
+  
+  # get proportion of divergent transitions for each chain
+  get_prop_divergent_chain <- function(samples) {
+    # divergences is a vector which stored whether each iteration was divergent
+    divergences <- attr(samples, "sampler_params") %>%
+      pluck("divergent__")
+    # discard warmup iterations
+    warmup <- seq_len(1000)
+    divergences <- divergences[-warmup]
+    sum(divergences) / length(divergences)
+  }
+  
+  vnapply(fit@sim$samples, get_prop_divergent_chain) %>%
+    mean()
+}
+
+prop_divergent <- vnapply(seq_len(N_samples), get_prop_divergent)
+prop_divergent %>%
+  enframe(name = NULL, value = "prop_divergent") %>%
+  ggplot(aes(x = prop_divergent)) +
+  geom_histogram() +
+  theme_bw()
+
+sum(prop_divergent > 0) / N_samples # proportion of simulations with divergences
+
+```
+
+```{r}
+```
