@@ -1,0 +1,182 @@
+---
+title: "Simulate data with seasonality"
+author: "Ada Yan"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r global_options, include=FALSE}
+knitr::opts_chunk$set(warning=FALSE, message=FALSE, echo = FALSE)
+```
+
+
+```{r include = FALSE}
+rm(list = ls())
+library(tidyverse)
+library(ggforce)
+dir_name <- "output/dropout_paper_files1/"
+if(!dir.exists(dir_name)) dir.create(dir_name)
+source("general_functions.R")
+set.seed(1)
+
+```
+
+```{r}
+days_in_year <- 365.25
+true_mean_time_reinfection <- c(.1, .5, 1, seq(2, 10, by = 2))
+calc_lambda <- function(mean_time) 1 / mean_time / days_in_year
+N <- 1000
+time_to_end_date <- days_in_year * 10
+xi <- c(.5, .75, 1)
+par_grid <- expand_grid(true_mean_time_reinfection = true_mean_time_reinfection,
+                        xi = xi)
+```
+
+```{r}
+simulate_data_seasonality <- function(true_mean_time_reinfection, xi, eval = TRUE) {
+  sim_filename <- paste0(dir_name, "sim_data_seasonality2_", 
+                         make_filename_from_number(true_mean_time_reinfection), "_",
+                         make_filename_from_number(xi), ".rds")
+  if(!eval) return(sim_filename)
+  
+  lambda <- calc_lambda(true_mean_time_reinfection)
+  dt <- .1 # time step for simulation
+  
+  # Tau-leap simulator (explicit Euler tau-leap)
+  tau_leap <- function(t_end, dt) {
+    phi <- runif(1, 0, 365) # random starting time relative to peak in seasonality
+    # x0: initial state vector (numeric)
+    # t0: initial time
+    # t_end: final time
+    # dt: fixed tau step
+    # S: stoichiometry matrix (n_species x n_reactions)
+    # propensity_fun: function(x) -> numeric vector of length n_reactions
+    
+    n_steps <- ceiling(t_end / dt)
+    x        <- 1
+    t        <- 0
+    
+    for (k in 1:n_steps) {
+      # If we’re about to overstep t_end, shrink final step
+      if (t + dt > t_end) {
+        dt <- t_end - t
+      }
+      lambda_t_propensity <- lambda * (1 - xi * cos(2 * pi * (t - phi) / 365))
+      
+      # Poisson leaps for each reaction: K_j ~ Pois(a_j * dt)
+      # Ensure non-negative arguments for rpois (in case of numerical issues)
+      K <- rpois(1, pmax(lambda_t_propensity * dt, 0))
+
+      t <- t + dt
+      
+      if (t >= t_end | K > 0) break # break if event happened or at end
+    }
+    if(K == 0) return(-1) # if event never happened, return -1, else return event time
+    
+    t
+  }
+  
+  
+  next_times <- replicate(N, tau_leap(time_to_end_date, dt))
+  saveRDS(next_times, sim_filename)
+  next_times
+}
+```
+
+```{r eval = FALSE}
+invisible(apply_named_args(mutate(par_grid, eval = TRUE), 1, simulate_data_seasonality))
+```
+
+Now fit Model 1 to the data
+
+```{r}
+do_inference <- function(sim_fn, inference_model, true_mean_time_reinfection, xi, eval = TRUE) {
+  inferred_vars <- formalArgs(sim_fn) %>% setdiff("eval")
+  
+  par_values = list(true_mean_time_reinfection = true_mean_time_reinfection,
+                    xi = xi)
+  par_values <- par_values[inferred_vars]
+  
+  sim_filename <- do.call(sim_fn, c(par_values, list(eval = FALSE)))
+  fit_filename <- gsub("sim_data", "fit_model_1", sim_filename)
+  if(!eval) return(fit_filename)
+  time_between_cases <- sim_filename %>% readRDS()
+  
+  data_list <- list(N = length(time_between_cases), 
+                    time_between_cases = time_between_cases,
+                    D = time_to_end_date)
+  
+  fit <- fit_stan_defaults(inference_model, data_list)
+  saveRDS(fit, fit_filename)
+  invisible(NULL)
+}
+
+get_quantiles <- function(sim_fn, true_mean_time_reinfection, true_xi) {
+  quantile_df <- function(x, probs = c(0.025, 0.5, 0.975)) {
+    tibble(
+      val = quantile(x, probs, na.rm = TRUE),
+      quant = probs
+    )
+  }
+  
+  par_names <- "one_on_lambda"
+
+  filename <- do_inference(sim_fn = sim_fn, 
+                            true_mean_time_reinfection = true_mean_time_reinfection, 
+                            xi = true_xi, 
+                            eval = FALSE)
+  # print(filename)
+if(!file.exists(filename)) stop(filename)
+quantiles <- filename %>%
+    readRDS() %>%
+    pluck("fit") %>%
+    as.matrix() %>%
+    as_tibble() %>%
+    select(any_of(par_names)) %>%
+    pivot_longer(everything(), names_to = "par_name") %>%
+    group_by(par_name) %>%
+    reframe(quantile_df(value)) %>%
+    ungroup() %>%
+    mutate(true_one_on_lambda = !!true_mean_time_reinfection * days_in_year,
+           true_xi = !!true_xi) %>%
+    select(par_name, val, quant, starts_with("true")) %>%
+    mutate(error = (val - true_one_on_lambda) / true_one_on_lambda,
+           error = error * 100)
+}
+
+plot_error_base <- function(quantiles, x_var) {
+  quantiles %>%
+    ggplot(aes(.data[[x_var]])) +
+    geom_point(aes(y = `0.5`)) +
+    geom_errorbar(aes(ymin = `0.025`, ymax = `0.975`)) +
+    geom_hline(yintercept = 0, linetype = "dotted") +
+    theme_bw() +
+    coord_cartesian(ylim = c(-200, 200)) +
+    ylab("Error (%)")
+}
+```
+
+```{r eval = FALSE}
+inference_model <- "infer_reinfection"
+inference_model <- rstan::stan_model(get_model_filename(inference_model))
+apply_named_args(par_grid, 1, \(true_mean_time_reinfection, xi) do_inference(simulate_data_seasonality, "infer_reinfection", true_mean_time_reinfection, xi, eval = TRUE))
+
+quantiles_reinfection <- apply_named_args(par_grid, 1, 
+                                          \(true_mean_time_reinfection, xi) 
+                                          get_quantiles(simulate_data_seasonality, true_mean_time_reinfection, xi)) %>%
+  bind_rows()
+saveRDS(quantiles_reinfection, paste0(dir_name, "quantiles_seasonality2.rds"))
+```
+
+```{r error-reinfection, fig.cap = "Percentage error in estimates of $1/\\lambda$ for Model 1.", fig.width = 8, fig.height = 3}
+quantiles_reinfection <- readRDS(paste0(dir_name, "quantiles_seasonality2.rds"))
+quantiles_reinfection %>%
+  select(true_one_on_lambda, true_xi, quant, error) %>%
+  pivot_wider(names_from = quant, values_from = error) %>%
+  mutate(true_xi = paste0(" $\\xi = $", true_xi)) %>%
+  plot_error_base(x_var = "true_one_on_lambda") +
+  facet_wrap(~true_xi, nrow = 1, labeller = label_tex) +
+  xlab("True mean time to reinfection (days)")
+```
+```{r}
+```

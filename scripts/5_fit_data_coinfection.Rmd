@@ -147,7 +147,7 @@ lapply(seq_len(N_samples), do_inference_partial)
 
 ```{r eval = FALSE}
 get_quantiles <- function(idx) {
-  quantile_df <- function(x, probs = c(0.25, 0.5, 0.75)) {
+  quantile_df <- function(x, probs = c(0.025, 0.5, 0.975)) {
     tibble(
       val = quantile(x, probs, na.rm = TRUE),
       quant = probs
@@ -179,7 +179,7 @@ quantiles <- lapply(seq_len(N_samples), get_quantiles) %>%
 saveRDS(quantiles, paste0(dir_name, "quantiles_coinfection.rds"))
 ```
 
-```{r abs-error, fig.cap = "Median and IQR of inferred values.", fig.width = 8, fig.height = 8}
+```{r abs-error, fig.cap = "Median and 95%CI of inferred values.", fig.width = 8, fig.height = 8}
 quantiles <- readRDS(paste0(dir_name, "quantiles_coinfection.rds"))
 
 latex_par_names <- function(my_tibble) {
@@ -217,7 +217,7 @@ quantiles %>%
   pivot_wider(names_from = quant, values_from = val) %>%
   ggplot(aes(x = true_value)) +
   facet_wrap(~par_name, scales = "free", labeller = label_tex) +
-  geom_errorbar(aes(ymin = `0.25`, ymax = `0.75`)) +
+  geom_errorbar(aes(ymin = `0.025`, ymax = `0.975`)) +
   geom_point(aes(y = `0.5`)) +
   geom_blank(data = par_ranges, aes(x = value, y = value)) +
   geom_line(data = par_ranges, aes(x = value, y = value), linetype = "dotted") +
@@ -227,74 +227,53 @@ quantiles %>%
   theme(aspect.ratio = 1)
 ```
 
-Try some different ways of plotting:
 
-```{r error, fig.width = 8, fig.height = 8, fig.cap = "True value (x-axis) vs. 95% CI for percentage error in inferred value (y-axis), for different model parameters. The shaded area represents the bounds in the percentage error due to the bounds of the prior distribution."}
-# sample 100 true values within min and max and calculate the bounds of the error for these true values
-par_ranges_wide <- par_ranges %>%
-  mutate(range = rep(c("lower", "upper"), n() / 2)) %>%
-  pivot_wider(names_from = range, values_from = value) %>%
-  expand_grid(value = seq(0, 1, length.out = 100)) %>%
-  mutate(value = (upper - lower) * value + lower,
-         error_lower = (lower - value) / value * 100,
-         error_upper = (upper - value) / value * 100)
-
-quantiles %>%
-  select(par_name, quant, error, true_value) %>%
-  pivot_wider(names_from = quant, values_from = error) %>%
-  ggplot(aes(x = true_value)) +
-  facet_wrap(~par_name, scales = "free") +
-  geom_ribbon(data = par_ranges_wide, aes(x = value, ymin = error_lower, ymax = error_upper), fill = "lightgrey") +
-  geom_errorbar(aes(ymin = `0.25`, ymax = `0.75`)) +
-  geom_point(aes(y = `0.5`)) +
-  # geom_blank(data = par_ranges, aes(x = value, y = value)) +
-  # geom_line(data = par_ranges, aes(x = value, y = value), linetype = "dotted") +
-  theme_bw() +
-  xlab("True value") +
-  ylab("Error in inferred value") +
-  coord_cartesian(ylim = c(-200, 200)) +
-  geom_hline(yintercept = 0, linetype = "dotted")
-# theme(aspect.ratio = 1)
-```
-
-```{r fig.widht = 8, fig.height = 3}
-# order parameters from lowest to highest IQR
-IQRs <- quantiles %>%
+```{r fig.width = 6, fig.height = 3}
+# order parameters from lowest to highest 95% CI
+CIs <- quantiles %>%
   latex_par_names() %>%
   filter(quant == 0.5) %>%
   group_by(par_name) %>%
-  summarise(lower = quantile(error, .25),
-            upper = quantile(error, .75)) %>%
-  mutate(IQR = upper - lower) %>%
-  arrange(IQR)
+  summarise(lower = quantile(error, .025),
+            upper = quantile(error, .975)) %>%
+  mutate(CI = upper - lower) %>%
+  arrange(CI)
 
-par_order <- IQRs %>%
+par_order <- CIs %>%
   pull(par_name)
 
-quantiles %>%
+g <- quantiles %>%
   latex_par_names() %>%
   mutate(par_name = factor(par_name, levels = par_order)) %>%
   filter(quant == 0.5) %>%
   ggplot(aes(x = par_name)) +
   geom_boxplot(aes(y = error)) +
-  coord_cartesian(ylim = c(-200, 200)) +
   scale_x_discrete(guide = guide_axis(angle = 90), labels = unname(latex2exp::TeX(par_order))) +
   theme_bw() +
   ylab("% error in inferred value") +
   xlab("Parameter")
+g
+g +   coord_cartesian(ylim = c(-200, 200))
 ```
 
-```{r fig.widht = 8, fig.height = 3}
-quantiles %>%
+
+```{r fig.width = 6, fig.height = 3}
+g <- quantiles %>%
   latex_par_names() %>%
-  mutate(par_name = factor(par_name, levels = par_order)) %>%
-  filter(quant == 0.5) %>%
-  ggplot(aes(x = par_name)) +
-  geom_boxplot(aes(y = error)) +
-  scale_x_discrete(guide = guide_axis(angle = 90), labels = unname(latex2exp::TeX(par_order))) +
+  mutate(par_name = factor(par_name, levels = par_order), idx = rep(seq_len(n()/3), each = 3)) %>%
+  select(par_name, quant, error, idx) %>%
+  pivot_wider(names_from = quant, values_from = error) %>%
+  mutate(range = `0.975`-`0.025`) %>%  
+  ggplot(aes(x = par_name, y = range)) +
+  # facet_wrap(~model, nrow = 1, drop = TRUE, scales = "free_x") +
+  geom_boxplot() +
   theme_bw() +
-  ylab("% error in inferred value") +
-  xlab("Parameter")
+  xlab("Parameter") +
+  ylab("Width of 95% CI (% of true value)")+
+  # geom_hline(yintercept = 0, linetype = "dotted") +
+  scale_x_discrete(guide = guide_axis(angle = 90), labels = unname(latex2exp::TeX(par_order)))
+g
+g +   coord_cartesian(ylim = c(0, 500))
 ```
 
 ```{r}
@@ -307,41 +286,7 @@ plot_pairs <- function(idx) {
 
 lapply(c(1, 11), plot_pairs)
 ```
-Correlations not apparent (unlike treatment failure case -- why?) and there can be divergences. This might be because the log likelihood is jagged due to solving the ODEs? Might be better with `log_sum_exp`?
 
-```{r}
-get_prop_divergent <- function(idx) {
-  filename <- do_inference(idx, eval = FALSE)
-  if(!file.exists(filename)) return(NULL)
-  fit <- filename %>%
-    readRDS() %>%
-    pluck("fit")
-  
-  # get proportion of divergent transitions for each chain
-  get_prop_divergent_chain <- function(samples) {
-    # divergences is a vector which stored whether each iteration was divergent
-    divergences <- attr(samples, "sampler_params") %>%
-      pluck("divergent__")
-    # discard warmup iterations
-    warmup <- seq_len(1000)
-    divergences <- divergences[-warmup]
-    sum(divergences) / length(divergences)
-  }
-  
-  vnapply(fit@sim$samples, get_prop_divergent_chain) %>%
-    mean()
-}
-
-prop_divergent <- vnapply(seq_len(N_samples), get_prop_divergent)
-prop_divergent %>%
-  enframe(name = NULL, value = "prop_divergent") %>%
-  ggplot(aes(x = prop_divergent)) +
-  geom_histogram() +
-  theme_bw()
-
-sum(prop_divergent > 0) / N_samples # proportion of simulations with divergences
-
-```
 
 ```{r}
 ```

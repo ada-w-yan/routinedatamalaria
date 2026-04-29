@@ -164,7 +164,7 @@ lapply(seq_len(N_samples), do_inference_partial)
 
 ```{r eval = FALSE}
 get_quantiles <- function(idx) {
-  quantile_df <- function(x, probs = c(0.25, 0.5, 0.75)) {
+  quantile_df <- function(x, probs = c(0.025, 0.5, 0.975)) {
     tibble(
       val = quantile(x, probs, na.rm = TRUE),
       quant = probs
@@ -199,53 +199,4 @@ quantiles <- quantiles %>%
   inner_join(pivot_longer(samples_subset, -idx, names_to = "par_name", values_to = "true_value")) %>%
   mutate(error = (val - true_value) / true_value * 100)
 saveRDS(quantiles, paste0(dir_name, "quantiles_coinfection2.rds"))
-```
-
-```{r abs-error, fig.cap = "Median and IQR of inferred values.", fig.width = 5, fig.height = 2.5}
-quantiles <- readRDS(paste0(dir_name, "quantiles_coinfection2.rds"))
-
-par_ranges <- tibble(par_name = rep(c("one_on_p_s_lambda", 
-                                      "one_on_gamma"),
-                                    each = 2),
-                     value = c(1/0.03, 1/2e-4,
-                               0, 5000))
-
-quantiles %>%
-  select(par_name, quant, val, true_value) %>%
-  pivot_wider(names_from = quant, values_from = val) %>%
-  ggplot(aes(x = true_value)) +
-  facet_wrap(~par_name, scales = "free") +
-  geom_errorbar(aes(ymin = `0.25`, ymax = `0.75`)) +
-  geom_point(aes(y = `0.5`)) +
-  geom_line(data = par_ranges, aes(x = value, y = value), linetype = "dotted") +
-  theme_bw() +
-  ylab("Inferred value") +
-  xlab("True value") +
-  theme(aspect.ratio = 1)
-```
-
-Very similar results to using the simpler model.
-
-```{r, fig.width = 5, fig.height = 3}
-get_prop_dropout <- function(idx) {
-  time_between_cases <- simulate_data_coinfection(samples, idx, eval = FALSE) %>%
-  readRDS()
-  sum(time_between_cases < 0) / length(time_between_cases)
-}
-get_prop_dropout <- Vectorize(get_prop_dropout)
-
-prop_dropout <- quantiles %>%
-  filter(par_name == "one_on_p_s_lambda", quant == 0.5) %>%
-  mutate(prop_dropout = get_prop_dropout(idx))
-
-prop_dropout %>%
-  inner_join(samples) %>%
-  mutate(abs_error = abs(error),
-         abs_error = cut(abs_error, breaks = c(0, 20, 50, 100, Inf))) %>%
-  ggplot(aes(x = prop_dropout, y = s, colour = abs_error)) +
-  geom_point() +
-  scale_colour_viridis_d(option = "viridis", direction = -1) +
-  theme_bw() +
-  xlab("Proportion of individuals with no observed re-infection") +
-  labs(colour = "Magnitude of error (%)")
 ```
