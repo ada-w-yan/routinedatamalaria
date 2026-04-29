@@ -1,8 +1,6 @@
 # StructuralIdentifiability for malaria models
-
 using Pkg
-#Pkg.add("StructuralIdentifiability")
-Pkg.add(Pkg.PackageSpec(;name="StructuralIdentifiability", version="v0.5.15")) # need to use older version
+Pkg.add(Pkg.PackageSpec(;name="StructuralIdentifiability", version="v0.5.20")) 
 using StructuralIdentifiability
 
 ode1 = @ODEmodel(
@@ -40,7 +38,10 @@ ode5 = @ODEmodel(
     x2'(t) = ω * x1(t) + δ * x4(t) - (λ + γ) * x2(t), # state variable
     x3'(t) = s * λ * x2(t) - (τ + γ) * x3(t), # state variable
     x4'(t) = (1 - s) * λ * x2(t) - (δ + γ) * x4(t), # state variable
-    y1(t) = p * τ * x3(t), # outputs
+    y1(t) = p * τ * x3(t), # output
 )
-assess_identifiability(ode5,known_ic = [x1,x2,x3, x4])
-find_identifiable_functions(ode5,known_ic = [x1])
+
+output = assess_identifiability(ode5, known_ic = [x1, x2, x3, x4])
+show(stdout, "text/plain", output)
+output = find_identifiable_functions(ode5, known_ic = [x1, x2, x3, x4])
+show(stdout, "text/plain", output)
