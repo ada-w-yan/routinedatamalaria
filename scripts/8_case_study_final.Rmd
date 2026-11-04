@@ -160,7 +160,7 @@ saveRDS(time_between_cases, "time_between_cases_competing_risk.rds")
 ```{r}
 N_samples <- 100
 malaria_episode_t <- 14 # time since first presentation which is counted as the same malaria episode
-time_between_cases <- readRDS("time_between_cases_competing_risk.rds")
+time_between_cases <- readRDS("simulated_time_between_cases_competing_risk.rds") # note this is not the real data, but synthetic data created to demonstrate the code
 ```
 
 ```{r}
